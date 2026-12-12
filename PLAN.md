@@ -229,7 +229,7 @@ trade-off in speed versus quality.
 - Whisper auto-detects. Mixed Indonesian + English is assigned to whichever language
   dominates, which matches your rule.
 - **Indonesian vs Malay (risk R4):** whisper often labels Indonesian speech as Malay.
-  Pip keeps a "languages I speak" list (default: English, Indonesian, + your third
+  Pip keeps a "languages I speak" list (default: English, Indonesian, Japanese; editable
   language). If whisper's top pick is outside the list and a listed language is close
   in probability, Pip picks the listed one and re-runs that clip with the language fixed.
   That re-run happens only on such a mismatch.
@@ -340,7 +340,7 @@ debug mode is on) goes to `~/Library/Application Support/Pip/debug/`.
 
 ## 16. Open items I need from you
 
-1. **Third language** for check 2.
+1. ~~Third language~~ **Japanese** (decided 2026-12-12; voice: Kyoko, installed).
 2. **Xcode:** install it now (my recommendation; it's free, and I start with the Command
    Line Tools build meanwhile), or stay with the Command Line Tools build only.
 3. **Approval of the downloads in §11** (about 6 GB of models + Homebrew packages).

@@ -25,7 +25,7 @@ public final class PipSettings {
     }
 
     public static let defaultModel = "qwen3-vl:4b-instruct"
-    public static let defaultLanguages = ["en", "id"]
+    public static let defaultLanguages = ["en", "id", "ja"]
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
