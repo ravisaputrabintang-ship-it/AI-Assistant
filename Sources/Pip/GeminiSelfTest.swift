@@ -23,10 +23,11 @@ enum GeminiSelfTest {
         }
         PipLog.info("selftest start model=\(model) candidateThinking=\(candidateThinking.fieldPath.joined(separator: "."))=\(candidateThinking.value)")
 
-        let client = GeminiClient(model: model, key: { key }, internetAllowed: { true })
+        let allowed = settings.allowInternet
+        let client = GeminiClient(model: model, key: { key }, internetAllowed: { allowed })
 
         // (a) text, plus one raw look at the first event.
-        await rawProbe(label: "selftest a raw", model: model, key: key, text: "Reply with the word ok.")
+        await rawProbe(label: "selftest a raw", model: model, key: key, allowInternet: settings.allowInternet, text: "Reply with the word ok.")
         await ask("selftest a", client, [ChatMessage(role: "user", content: "Reply with the word ok.")], nil)
 
         // (b) Pip's real system prompt, one prior exchange, Indonesian.
@@ -66,8 +67,17 @@ enum GeminiSelfTest {
         var text: String
     }
 
+    private static var sentAny = false
+
+    /// Waits 4 s before every request except the first (free-tier per-minute limits).
+    private static func pace() async {
+        if sentAny { try? await Task.sleep(for: .seconds(4)) }
+        sentAny = true
+    }
+
     private static func ask(_ label: String, _ client: GeminiClient, _ messages: [ChatMessage],
                             _ thinking: ThinkingSetting?) async {
+        await pace()
         let outcome = await withLimit {
             let start = ContinuousClock.now
             var text = ""
@@ -96,7 +106,7 @@ enum GeminiSelfTest {
     }
 
     /// Request (a) only: HTTP status, top-level keys of the first SSE event, and its usageMetadata.
-    private static func rawProbe(label: String, model: String, key: String, text: String) async {
+    private static func rawProbe(label: String, model: String, key: String, allowInternet: Bool, text: String) async {
         let body: Data
         do {
             body = try GeminiProtocol.body(messages: [ChatMessage(role: "user", content: text)], thinking: nil)
@@ -104,8 +114,9 @@ enum GeminiSelfTest {
             PipLog.info("\(label): could not encode body")
             return
         }
+        await pace()
         let request = GeminiClient.makeRequest(model: model, key: key, body: body)
-        guard let url = request.url, NetworkPolicy.isAllowed(url, internetAllowed: true) else {
+        guard let url = request.url, NetworkPolicy.isAllowed(url, internetAllowed: allowInternet) else {
             PipLog.info("\(label): blocked by NetworkPolicy")
             return
         }
@@ -115,20 +126,35 @@ enum GeminiSelfTest {
                 defer { session.finishTasksAndInvalidate() }
                 let (bytes, response) = try await session.bytes(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status != 200 {
+                    var errBody = Data()
+                    for try await b in bytes {
+                        errBody.append(b)
+                        if errBody.count >= 65_536 { break }
+                    }
+                    let st = GeminiProtocol.errorStatus(fromBody: errBody) ?? "-"
+                    var msg = "-"
+                    if let root = try? JSONSerialization.jsonObject(with: errBody) as? [String: Any],
+                       let e = root["error"] as? [String: Any], let m = e["message"] as? String {
+                        msg = clip(m)
+                    }
+                    return "http=\(status) error.status=\(st) error.message=\(msg)"
+                }
                 var buf = Data()
+                var total = 0
                 var first: Data?
                 for try await b in bytes {
+                    total += 1
                     if b == 0x0A {
                         if let s = String(data: buf, encoding: .utf8), s.hasPrefix("data:") {
                             first = Data(s.dropFirst(5).trimmingCharacters(in: .whitespaces).utf8)
                             break
                         }
                         buf.removeAll(keepingCapacity: true)
-                        if status != 200 && buf.count > 4000 { break }
                     } else {
                         buf.append(b)
-                        if buf.count > 100_000 { break }
                     }
+                    if total > 65_536 { break }
                 }
                 guard let first, let obj = try? JSONSerialization.jsonObject(with: first) as? [String: Any] else {
                     return "http=\(status) first event: none (non-SSE or error body)"
@@ -179,7 +205,7 @@ enum GeminiSelfTest {
         return Int(c.seconds * 1000 + c.attoseconds / 1_000_000_000_000_000)
     }
 
-    private static func clip(_ s: String) -> String {
+    nonisolated private static func clip(_ s: String) -> String {
         let flat = s.replacingOccurrences(of: "\r\n", with: "⏎").replacingOccurrences(of: "\n", with: "⏎")
         return flat.count > 400 ? String(flat.prefix(400)) + "…" : flat
     }
