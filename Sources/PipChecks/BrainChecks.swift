@@ -82,5 +82,35 @@ enum BrainChecks {
             expectEqual(GeminiFailure.from(httpStatus: 400, errorStatus: "INVALID_ARGUMENT"), .other("http-400"),
                         "failureOtherBadRequest")
         }
+
+        Harness.run("GeminiProtocol") {
+            let msgs = [ChatMessage(role: "system", content: "SYS"),
+                        ChatMessage(role: "user", content: "q1"), ChatMessage(role: "assistant", content: "a1"),
+                        ChatMessage(role: "user", content: "q2", images: ["QUJD"])]
+            let json = try JSONSerialization.jsonObject(with: try GeminiProtocol.body(messages: msgs, thinking: nil)) as! [String: Any]
+            let sys = (json["systemInstruction"] as! [String: Any])["parts"] as! [[String: Any]]
+            expectEqual(sys.first?["text"] as? String, "SYS", "geminiSystemInstruction")
+            let contents = json["contents"] as! [[String: Any]]
+            expectEqual(contents.map { $0["role"] as! String }, ["user", "model", "user"], "geminiRoles")
+            let lastParts = contents[2]["parts"] as! [[String: Any]]
+            expectEqual((lastParts[0]["inlineData"] as? [String: String])?["mimeType"], "image/jpeg", "geminiImageFirst")
+            expectEqual(lastParts[1]["text"] as? String, "q2", "geminiTextAfterImage")
+            expectEqual((json["generationConfig"] as! [String: Any])["maxOutputTokens"] as? Int, 1024, "geminiOutputCap")
+            expect((json["generationConfig"] as! [String: Any])["temperature"] == nil, "geminiNoTemperature")
+            let withThinking = try JSONSerialization.jsonObject(with: try GeminiProtocol.body(messages: msgs,
+                thinking: ThinkingSetting(fieldPath: ["thinkingConfig", "thinkingLevel"], value: "low"))) as! [String: Any]
+            expectEqual(((withThinking["generationConfig"] as! [String: Any])["thinkingConfig"] as? [String: String])?["thinkingLevel"], "low", "geminiThinkingPath")
+
+            var sse = SSELineBuffer()
+            let lines = sse.append(Data("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n: ping\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]}}]}\n".utf8))
+            expectEqual(lines.compactMap(GeminiProtocol.text(fromEvent:)), ["Hel", "lo"], "sseTwoEvents")
+            expectEqual(GeminiProtocol.text(fromEvent: Data("{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}".utf8)), nil, "sseNoTextIsEmpty")
+            expectEqual(GeminiProtocol.errorStatus(fromBody: Data("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}".utf8)), "RESOURCE_EXHAUSTED", "geminiErrorStatus")
+            var split = SSELineBuffer()
+            expectEqual(split.append(Data("data: {\"a\"".utf8)).count, 0, "sseWaitsForLineEnd")
+            expectEqual(split.append(Data(":1}\n".utf8)).count, 1, "sseJoinsSplitLine")
+            var crlf = SSELineBuffer()
+            expectEqual(crlf.append(Data("data: {\"b\":2}\r\n\r\n".utf8)).map { String(decoding: $0, as: UTF8.self) }, ["{\"b\":2}"], "sseCRLF")
+        }
     }
 }
