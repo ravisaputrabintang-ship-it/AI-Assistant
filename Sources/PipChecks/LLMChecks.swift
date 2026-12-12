@@ -154,6 +154,8 @@ enum LLMChecks {
         }
 
         Harness.run("ScreenRouterGate") {
+            expect(ScreenRouter.obviouslyAboutScreen("Apa di skrim saya?"), "keywordSkrim")
+            expect(ScreenRouter.obviouslyAboutScreen("Apa yang ada di skrin?"), "keywordSkrin")
             // Pointing or UI words: the model decides. Without them: no screen, no model call.
             for q in ["Write a reply to this email", "Where is the save button?", "Apa yang harus saya klik di sini?",
                       "Jelaskan grafik ini", "このボタンは何?", "Is this website safe?", "What app is open?",

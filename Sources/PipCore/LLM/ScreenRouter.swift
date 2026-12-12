@@ -3,7 +3,9 @@
 /// when needed (the user's choice). A screen word in the question settles it at once; otherwise a
 /// one-word question to the model, text only.
 public enum ScreenRouter {
-    static let screenWords: Set<String> = ["screen", "screens", "screenshot", "display", "monitor", "layar"]
+    static let screenWords: Set<String> = ["screen", "screens", "screenshot", "display", "monitor", "layar",
+                                              // Indonesian speakers say "skrin"; whisper also writes "skrim" (12/12).
+                                              "skrin", "skrim"]
     static let screenSubstrings = ["画面"]
 
     public static let systemPrompt = """
