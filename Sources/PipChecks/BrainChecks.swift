@@ -51,6 +51,20 @@ enum BrainChecks {
                                         now: t0.addingTimeInterval(61)),
                         .online, "keyRejectedBackoffEnds")
 
+            // A later failure never shortens a back-off already running, but can lengthen it.
+            var stacked = BrainChooser()
+            stacked.recordFailure(.quota, at: t0)
+            stacked.recordFailure(.other("http-500"), at: t0.addingTimeInterval(10))
+            expectEqual(stacked.choose(internetAllowed: true, hasKey: true, networkUp: true,
+                                       now: t0.addingTimeInterval(899)),
+                        .local(reason: "backoff"), "otherFailureDoesNotShortenQuotaBackoff")
+            var extended = BrainChooser()
+            extended.recordFailure(.timeout, at: t0)
+            extended.recordFailure(.quota, at: t0.addingTimeInterval(10))
+            expectEqual(extended.choose(internetAllowed: true, hasKey: true, networkUp: true,
+                                        now: t0.addingTimeInterval(899)),
+                        .local(reason: "backoff"), "laterFailureExtendsBackoff")
+
             // Success clears the last failure but does not shorten an active back-off.
             var recovered = BrainChooser()
             recovered.recordFailure(.quota, at: t0)
@@ -82,6 +96,36 @@ enum BrainChecks {
                         "failureOther")
             expectEqual(GeminiFailure.from(httpStatus: 400, errorStatus: "INVALID_ARGUMENT"), .other("http-400"),
                         "failureOtherBadRequest")
+        }
+
+        Harness.run("AnswerFallback") {
+            // Gemini failed before any text: this question is answered locally, and the reason is kept.
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.quota), gotText: false), .quota, "fallbackOnQuota")
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.noText), gotText: false), .noText, "fallbackOnNoText")
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.timeout), gotText: false), .timeout,
+                        "fallbackOnTimeout")
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.keyRejected), gotText: false), .keyRejected,
+                        "fallbackOnKeyRejected")
+            // A stream that ends with neither text nor an error gave no answer either.
+            expectEqual(FallbackRule.shouldFallBack(error: nil, gotText: false), .noText, "fallbackWhenStreamEndsEmpty")
+
+            // Some text was already shown and spoken: keep it, don't start again locally.
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.other("network:-1009")), gotText: true), nil, "fallbackAfterTextDoesNotRestart")
+            expectEqual(FallbackRule.shouldFallBack(error: nil, gotText: true), nil, "noFallbackOnSuccess")
+            expect(FallbackRule.shouldFallBack(error: CancellationError(), gotText: false) == nil, "noFallbackOnUserCancel")
+
+            // Refused before sending (only in a race after choose said online), or an error from elsewhere:
+            // still answered locally, never silence.
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.blocked, gotText: false), .other("blocked"),
+                        "fallbackOnBlockedRace")
+            expectEqual(FallbackRule.shouldFallBack(error: GeminiError.noKey, gotText: false), .other("no-key"),
+                        "fallbackOnNoKeyRace")
+            expectEqual(FallbackRule.shouldFallBack(error: URLError(.badServerResponse), gotText: false), .other("unknown"),
+                        "fallbackOnUnknownError")
+
+            // The reason logged when an online answer is cut off after some text.
+            expectEqual(FallbackRule.failure(for: GeminiError.failure(.other("network:-1009")))?.logReason,
+                        "error:network:-1009", "interruptedReason")
         }
 
         Harness.run("GeminiProtocol") {

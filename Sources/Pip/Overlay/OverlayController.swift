@@ -9,7 +9,8 @@ enum BubblePhase: Equatable {
     case heard(text: String, language: String)
     case thinking(language: String)
     case looking(language: String)
-    case answer(text: String, language: String, heard: String)
+    /// `brain` is "online" or "local": which model is answering.
+    case answer(text: String, language: String, heard: String, brain: String)
     case message(String)
 }
 
@@ -73,9 +74,9 @@ struct BubbleView: View {
             }
         case .looking(let language):
             Text("Looking at your screen… · \(language)").font(.system(size: 13, weight: .semibold))
-        case .answer(let text, let language, let heard):
+        case .answer(let text, let language, let heard, let brain):
             VStack(alignment: .leading, spacing: 3) {
-                Text("Pip · \(language)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                Text("Pip · \(language) · \(brain)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 // What Pip heard, so a misheard question is easy to spot.
                 Text("You: “\(heard)”").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                 Text(text).font(.system(size: 14)).lineLimit(10).fixedSize(horizontal: false, vertical: true)

@@ -9,7 +9,7 @@ enum PipLogBridge {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = PipSettings()
     private var statusItem: NSStatusItem!
     private let statusLine = NSMenuItem(title: "Pip — starting", action: nil, keyEquivalent: "")
@@ -56,6 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Watches the network path only (sends nothing); each question's brain choice reads it.
+        network.start()
         setUpStatusItem()
         hotkey = HotkeyManager(
             onPress: { [weak self] in self?.hotkeyDown() },
@@ -269,6 +271,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Answer
 
     private var lastAnswerPhase: BubblePhase?
+    /// Picks Gemini or the local model for each question and remembers Gemini failures for back-off.
+    private var chooser = BrainChooser()
+    /// The answer streaming now, so switching the internet off can stop an online one.
+    private var currentAnswer: StreamedAnswer?
+    private let network = NetworkWatcher()
+    /// Ephemeral: no cookies or cache from Gemini requests are kept on disk.
+    private let geminiSession = URLSession(configuration: .ephemeral)
 
     /// Loads the model into memory at launch, so the first question isn't a cold start (~11 s).
     private func warmModel() {
@@ -383,7 +392,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Streams the model's reply into the bubble and speaks it sentence by sentence.
+    /// Streams the reply into the bubble and speaks it sentence by sentence: from Gemini when the brain
+    /// chooser says online, else (or when Gemini fails before any text) from the local model.
     /// Sends the screenshot taken at key press only if the question needs it (ScreenRouter, the
     /// user's choice); the language goes after the question (.afterImage, M5).
     private func answer(_ t: Transcript) {
@@ -393,18 +403,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let model = settings.model
         let capture = captureTask, prewarm = prewarmTask
         let client = ollama
-        let code = t.language
         lastAnswerPhase = nil
         firstAudioLogged = false
         let past = history.messages()
         let unclear = PromptBuilder.isUnclear(confidence: t.confidence)
+        let brain = chooseBrain()
+        switch brain {
+        case .online: PipLog.info("brain=online")
+        case .local(let reason): PipLog.info("brain=local reason=\(reason)")
+        }
+        let online = brain == .online
+        let streamed = StreamedAnswer(heard: t.text, language: language, languageCode: t.language,
+                                      historyTurns: past.count / 2, isOnline: online)
+        currentAnswer = streamed
 
         answerTask = Task { @MainActor [weak self] in
-            var reply = ""
-            var splitter = SentenceSplitter()
-            var gotToken = false
-            var looped = false
-            await prewarm?.value
+            // An online answer doesn't wait for the local warm-up; a local one does, as before.
+            if !online { await prewarm?.value }
             var shot = await capture?.value
             if shot == nil, !Permissions.screenRecordingGranted(), ScreenRouter.obviouslyAboutScreen(t.text) {
                 // Without Screen Recording the model would say "I can't see your screen, describe it".
@@ -428,46 +443,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if unclear { PipLog.info("question heard unclearly; the model is told it may be misheard") }
             let messages = PromptBuilder.messages(history: past, userText: t.text, languageName: language,
                                                   imageBase64: shot?.base64, placement: .afterImage, unclear: unclear)
-            // Spoken answers are short; the cap also bounds a reply that runs away.
-            let request = ChatRequest(model: model, messages: messages,
-                                      options: ChatOptions(num_predict: Self.answerTokenCap))
-            do {
-                for try await chunk in client.chat(request) {
-                    guard let self, let piece = chunk.message?.content, !piece.isEmpty else { continue }
-                    if !gotToken {
-                        gotToken = true
-                        if let r = self.releasedAt { PipLog.info("latency release→first_token=\(Self.ms(ContinuousClock.now - r))ms") }
-                    }
-                    reply += piece
-                    if RepetitionGuard.isLooping(reply) {
-                        PipLog.info("answer stopped: the model was repeating itself")
-                        looped = true
-                        break
-                    }
-                    let phase = BubblePhase.answer(text: Self.visibleText(reply), language: language, heard: t.text)
-                    self.lastAnswerPhase = phase
-                    self.overlay.show(phase)
-                    for sentence in splitter.consume(piece) { self.speaker.enqueue(sentence, languageCode: code) }
-                }
-                guard let self, !Task.isCancelled else { return }
-                if let rest = splitter.finish(), !looped { self.speaker.enqueue(rest, languageCode: code) }
-                PipLog.info("answer done chars=\(reply.count) history_turns=\(past.count / 2)")
-                self.history.record(user: t.text, assistant: Self.visibleText(reply))
-                PipLog.debug("reply: \(reply)")
-                self.answerTask = nil
-                self.updateStatusLine(state: self.speaker.isSpeaking ? "speaking" : "idle")
-                if !self.speaker.isSpeaking { self.overlay.show(self.lastAnswerPhase ?? .message(""), hideAfter: 8) }
-            } catch is CancellationError {
-                PipLog.info("answer interrupted by the user")
-            } catch {
-                guard let self else { return }
-                self.answerTask = nil
-                let message = (error as? OllamaError)?.userMessage ?? "Something went wrong: \(error.localizedDescription)"
-                PipLog.error("answer failed: \(message)")
-                self.updateStatusLine(state: "idle")
-                self.overlay.show(.message(message), hideAfter: 8)
+            guard let self, !Task.isCancelled else { return }   // stopped while routing: send nothing
+            if online {
+                let fallBack = await self.answerOnline(messages, into: streamed)
+                guard fallBack else { return }
+            }
+            await self.answerLocally(messages, model: model, into: streamed)
+        }
+    }
+
+    /// The brain for a question asked now.
+    private func chooseBrain() -> Brain {
+        let allowed = settings.allowInternet
+        // The Keychain is read only when the key could be used (internet off wins first anyway).
+        return chooser.choose(internetAllowed: allowed, hasKey: allowed && keyStore.hasKey,
+                              networkUp: network.isUp, now: Date())
+    }
+
+    /// Streams the answer from Gemini; a timer gives up if no text has come within `BrainChooser.firstTextTimeout`.
+    /// Returns true when the local model should answer instead: Gemini failed before any text was shown.
+    private func answerOnline(_ messages: [ChatMessage], into streamed: StreamedAnswer) async -> Bool {
+        let keyStore = self.keyStore
+        // The client checks the switch again just before sending: read live from the same UserDefaults
+        // (thread-safe) through a fresh PipSettings, which isn't Sendable itself.
+        let gemini = GeminiClient(model: settings.geminiModel, key: { keyStore.load() },
+                                  internetAllowed: { PipSettings().allowInternet }, session: geminiSession)
+        let stream = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }   // stopped before it started: send nothing
+            for try await piece in gemini.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
+                guard !Task.isCancelled, self?.add(piece, to: streamed) == true else { break }
             }
         }
+        // Sets the flag before cancelling, so a timeout is never taken for the user stopping the answer.
+        let timer = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(BrainChooser.firstTextTimeout))
+            guard !Task.isCancelled, !streamed.gotText else { return }
+            streamed.timedOut = true
+            stream.cancel()
+        }
+        // The stream runs in its own task (so the timer can stop it alone); the user's stop reaches it here.
+        let result = await withTaskCancellationHandler {
+            await stream.result
+        } onCancel: {
+            stream.cancel()
+            timer.cancel()
+        }
+        timer.cancel()
+        guard !Task.isCancelled else { return false }   // the user stopped the answer
+
+        let error: Error?
+        if streamed.timedOut {
+            error = GeminiError.failure(.timeout)
+        } else if case .failure(let e) = result {
+            error = e
+        } else {
+            error = nil
+        }
+        if let failure = FallbackRule.shouldFallBack(error: error, gotText: streamed.gotText) {
+            chooser.recordFailure(failure, at: Date())
+            PipLog.info("brain=online→local reason=\(failure.logReason)")
+            streamed.isOnline = false
+            updateStatusLine(state: "thinking")   // "Gemini key not accepted" shows at once
+            return true
+        }
+        if let error {
+            // Some text was already shown and spoken: keep it and end here, so nothing is said twice.
+            PipLog.info("brain=online interrupted reason=\(FallbackRule.failure(for: error)?.logReason ?? "cancelled")")
+        } else {
+            chooser.recordSuccess()
+        }
+        finishAnswer(streamed)
+        return false
+    }
+
+    /// Streams the answer from the local model, as before the online brain.
+    private func answerLocally(_ messages: [ChatMessage], model: String, into streamed: StreamedAnswer) async {
+        // Spoken answers are short; the cap also bounds a reply that runs away.
+        let request = ChatRequest(model: model, messages: messages,
+                                  options: ChatOptions(num_predict: Self.answerTokenCap))
+        do {
+            for try await chunk in ollama.chat(request) {
+                guard !Task.isCancelled else { break }
+                guard let piece = chunk.message?.content, !piece.isEmpty else { continue }
+                guard add(piece, to: streamed) else { break }
+            }
+            guard !Task.isCancelled else { return }
+            finishAnswer(streamed)
+        } catch is CancellationError {
+            PipLog.info("answer interrupted by the user")
+        } catch {
+            guard !Task.isCancelled else { return }
+            answerTask = nil
+            let message = (error as? OllamaError)?.userMessage ?? "Something went wrong: \(error.localizedDescription)"
+            PipLog.error("answer failed: \(message)")
+            updateStatusLine(state: "idle")
+            overlay.show(.message(message), hideAfter: 8)
+        }
+    }
+
+    /// Shows and speaks one streamed piece of the answer, from either brain. Returns false once the reply
+    /// has started repeating itself; the caller then stops its stream.
+    private func add(_ piece: String, to streamed: StreamedAnswer) -> Bool {
+        if !streamed.gotText {
+            streamed.gotText = true
+            if let r = releasedAt { PipLog.info("latency release→first_token=\(Self.ms(ContinuousClock.now - r))ms") }
+        }
+        streamed.reply += piece
+        if RepetitionGuard.isLooping(streamed.reply) {
+            PipLog.info("answer stopped: the model was repeating itself")
+            streamed.looped = true
+            return false
+        }
+        let phase = BubblePhase.answer(text: Self.visibleText(streamed.reply), language: streamed.language,
+                                       heard: streamed.heard, brain: streamed.isOnline ? "online" : "local")
+        lastAnswerPhase = phase
+        overlay.show(phase)
+        for sentence in streamed.splitter.consume(piece) {
+            speaker.enqueue(sentence, languageCode: streamed.languageCode)
+        }
+        return true
+    }
+
+    /// Ends an answer that streamed in, from either brain: speaks the last piece, remembers the turn, goes idle.
+    private func finishAnswer(_ streamed: StreamedAnswer) {
+        if let rest = streamed.splitter.finish(), !streamed.looped {
+            speaker.enqueue(rest, languageCode: streamed.languageCode)
+        }
+        PipLog.info("answer done chars=\(streamed.reply.count) history_turns=\(streamed.historyTurns)")
+        history.record(user: streamed.heard, assistant: Self.visibleText(streamed.reply))
+        PipLog.debug("reply: \(streamed.reply)")
+        answerTask = nil
+        updateStatusLine(state: speaker.isSpeaking ? "speaking" : "idle")
+        if !speaker.isSpeaking { overlay.show(lastAnswerPhase ?? .message(""), hideAfter: 8) }
     }
 
     /// A screen question while Screen Recording is off: says how to turn it on and opens that
@@ -553,7 +660,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Pip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
+        menu.delegate = self
         statusItem.menu = menu
+    }
+
+    /// The network and back-offs change on their own, so the brain shown is refreshed when the menu opens.
+    func menuWillOpen(_ menu: NSMenu) {
+        updateStatusLine(state: lastState)
     }
 
     private func setIcon(active: Bool) {
@@ -566,8 +679,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusLine(state: String) {
         let key = activeHotkey?.displayName ?? "no hotkey (registration failed)"
         lastState = state
-        let brain = settings.allowInternet && keyStore.hasKey ? "online (Gemini)" : "local"
-        statusLine.title = "Pip — \(state) · hold \(key) · \(brain)"
+        statusLine.title = "Pip — \(state) · hold \(key) · \(brainStatus)"
+    }
+
+    /// The brain the next question would use, or that Google refused the key.
+    private var brainStatus: String {
+        if chooser.lastFailure == .keyRejected { return "Gemini key not accepted" }
+        return chooseBrain() == .online ? "online (Gemini)" : "local"
     }
 
     @objc private func startNewChat() {
@@ -585,15 +703,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleInternet() {
         if settings.allowInternet {
-            settings.allowInternet = false
-            PipLog.info("allow internet off")
+            turnInternetOff()
         } else if keyStore.hasKey {
             settings.allowInternet = true
             PipLog.info("allow internet on")
+            refreshInternetUI()
         } else {
             // No key yet: ask for one; the switch turns on only after a successful Save.
             openKeyWindow(turnOnAfterSave: true)
-            return
+        }
+    }
+
+    /// Allow Internet goes off (the switch, or the key was removed). An online answer in progress stops
+    /// at once, so nothing more is sent.
+    private func turnInternetOff() {
+        settings.allowInternet = false
+        PipLog.info("allow internet off")
+        if answerTask != nil, currentAnswer?.isOnline == true {
+            interruptAnswer()
+            updateStatusLine(state: "idle")
+            overlay.show(lastAnswerPhase ?? .message("Internet off — answer stopped."), hideAfter: 4)
         }
         refreshInternetUI()
     }
@@ -605,6 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: keyStore,
             onSaved: { [weak self] in
                 guard let self else { return }
+                self.chooser = BrainChooser()   // a new key is tried at once, even during a back-off
                 if turnOnAfterSave {
                     self.settings.allowInternet = true
                     PipLog.info("allow internet on")
@@ -613,16 +743,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onRemoved: { [weak self] in
                 guard let self else { return }
+                self.chooser = BrainChooser()   // "key not accepted" was about the key just removed
                 if self.settings.allowInternet {
-                    self.settings.allowInternet = false
-                    PipLog.info("allow internet off")
+                    self.turnInternetOff()
+                } else {
+                    self.refreshInternetUI()
                 }
-                self.refreshInternetUI()
             })
     }
 
     private func refreshInternetUI() {
         internetItem.state = settings.allowInternet ? .on : .off
         updateStatusLine(state: lastState)
+    }
+}
+
+/// One answer as it streams in, from either brain: what to show and speak, and how far it got.
+@MainActor
+private final class StreamedAnswer {
+    let heard: String
+    let language: String
+    let languageCode: String
+    let historyTurns: Int
+    /// Gemini is answering. False for the local model, also after a fallback.
+    var isOnline: Bool
+    var reply = ""
+    var splitter = SentenceSplitter()
+    var gotText = false
+    var looped = false
+    /// Set by the first-text timer just before it stops the Gemini request.
+    var timedOut = false
+
+    init(heard: String, language: String, languageCode: String, historyTurns: Int, isOnline: Bool) {
+        self.heard = heard
+        self.language = language
+        self.languageCode = languageCode
+        self.historyTurns = historyTurns
+        self.isOnline = isOnline
     }
 }

@@ -36,11 +36,36 @@ public enum GeminiFailure: Equatable, Sendable {
     }
 }
 
-/// Errors thrown by the Gemini client. `blocked` means Gemini answered with no text (for example a safety block).
+/// Errors thrown by the Gemini client. `blocked`: the request was refused before sending (Allow Internet is off,
+/// or the URL is not allowed). `noKey`: no key is saved. An answer with no text is `failure(.noText)`.
 public enum GeminiError: Error, Equatable, Sendable {
     case blocked
     case noKey
     case failure(GeminiFailure)
+}
+
+/// What to do after a Gemini attempt: answer this question locally, or keep what Gemini gave.
+public enum FallbackRule {
+    /// The failure an error from a Gemini attempt stands for; nil for a cancellation (the user stopped it).
+    /// `blocked` and `noKey` only happen in a race after `BrainChooser.choose` said online.
+    public static func failure(for error: Error) -> GeminiFailure? {
+        if error is CancellationError { return nil }
+        switch error as? GeminiError {
+        case .failure(let failure): return failure
+        case .blocked: return .other("blocked")
+        case .noKey: return .other("no-key")
+        case nil: return .other("unknown")
+        }
+    }
+
+    /// The failure to fall back for, or nil to keep Gemini's answer: it succeeded, or some text was already
+    /// shown and spoken (never said twice), or the user stopped it. A stream that ends with neither text nor
+    /// an error gave no answer: `.noText`.
+    public static func shouldFallBack(error: Error?, gotText: Bool) -> GeminiFailure? {
+        if gotText { return nil }
+        guard let error else { return .noText }
+        return failure(for: error)
+    }
 }
 
 /// Decides between Gemini and the local model, and remembers recent Gemini failures for back-off.
@@ -66,10 +91,13 @@ public struct BrainChooser: Sendable {
         return .online
     }
 
+    /// Starts a back-off. One already running is never shortened (a timeout just after a quota error
+    /// keeps the 900 s), only lengthened.
     public mutating func recordFailure(_ failure: GeminiFailure, at date: Date) {
         lastFailure = failure
         let backoff = failure == .quota ? Self.quotaBackoff : Self.otherBackoff
-        backoffUntil = date.addingTimeInterval(backoff)
+        let end = date.addingTimeInterval(backoff)
+        backoffUntil = max(backoffUntil ?? end, end)
     }
 
     /// Clears the last failure. An active back-off is left alone, so a success can't shorten it.
