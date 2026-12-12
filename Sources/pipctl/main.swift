@@ -8,6 +8,8 @@ func usage() -> Never {
     usage:
       pipctl stt [--langs en,id,ja] <audio file>...   transcribe + detect language
       pipctl ask [--model m] [--image file] [--lang Name] [--ctx N] [--prewarm] [--placement system|afterImage] "<question>"
+      pipctl voices [--langs en,id,ja]                 chosen voice per language
+      pipctl say --lang <code> [--stream] "<text>"     speak (--stream: 20 chars / 50 ms)
       pipctl stt-profile [--model PATH] [--audio-ctx N] [--runs N] <audio file>...
                                                       time detection and transcription separately
     """)
@@ -151,8 +153,66 @@ func ask(_ args: [String]) async throws {
           + "eval_count=\(last?.eval_count.map(String.init) ?? "-") total=\(ms(ContinuousClock.now - start))ms")
 }
 
+func voices(_ args: [String]) {
+    var langs = PipSettings.defaultLanguages
+    if let i = args.firstIndex(of: "--langs"), i + 1 < args.count { langs = args[i + 1].split(separator: ",").map(String.init) }
+    let speaker = Speaker()
+    for code in langs {
+        let (voice, missing) = speaker.voice(for: code)
+        let name = LanguageInfo.englishName(for: code)
+        if missing {
+            print("\(code): MISSING — \(VoiceRanker.missingVoiceMessage(languageName: name))")
+        } else if let v = voice {
+            print("\(code): \(v.name) (\(v.language), quality \(v.quality.rawValue)) \(v.identifier)")
+        }
+    }
+}
+
+/// Speaks text; with --stream it arrives 20 characters every 50 ms, like a model's reply.
+func say(_ args: [String]) {
+    var lang = "en"
+    var stream = false
+    var words: [String] = []
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--lang" where i + 1 < args.count: lang = args[i + 1]; i += 2
+        case "--stream": stream = true; i += 1
+        default: words.append(args[i]); i += 1
+        }
+    }
+    let text = words.joined(separator: " ")
+    guard !text.isEmpty else { usage() }
+    let speaker = Speaker()
+    let start = ContinuousClock.now
+    var firstAudio: Int?
+    var finished = false
+    speaker.onFirstAudio = { firstAudio = ms(ContinuousClock.now - start) }
+    speaker.onFinished = { finished = true }
+    func pump(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+    if stream {
+        var splitter = SentenceSplitter()
+        var rest = Substring(text)
+        while !rest.isEmpty {
+            let piece = rest.prefix(20)
+            rest = rest.dropFirst(20)
+            for s in splitter.consume(String(piece)) { speaker.enqueue(s, languageCode: lang) }
+            pump(0.05)
+        }
+        if let last = splitter.finish() { speaker.enqueue(last, languageCode: lang) }
+        print("stream_end=\(ms(ContinuousClock.now - start))ms")
+    } else {
+        speaker.enqueue(text, languageCode: lang)
+    }
+    while !finished { pump(0.05) }
+    print("first_audio=\(firstAudio.map(String.init) ?? "-")ms done=\(ms(ContinuousClock.now - start))ms")
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else { usage() }
+if command == "voices" { voices(Array(args.dropFirst())); exit(0) }
+if command == "say" { say(Array(args.dropFirst())); exit(0) }
 if command == "ask" {
     do {
         try await ask(Array(args.dropFirst()))

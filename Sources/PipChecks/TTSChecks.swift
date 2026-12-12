@@ -1,0 +1,85 @@
+import PipCore
+
+enum TTSChecks {
+    static func split(_ parts: [String]) -> ([String], String?) {
+        var s = SentenceSplitter()
+        var out: [String] = []
+        for p in parts { out += s.consume(p) }
+        return (out, s.finish())
+    }
+
+    static func run() {
+        Harness.run("SentenceSplitter") {
+            let basic = split(["Halo. Apa kabar? Baik"])
+            expectEqual(basic.0, ["Halo.", "Apa kabar?"], "splitBasic sentences")
+            expectEqual(basic.1, "Baik", "splitBasic rest")
+
+            let decimal = split(["Versi 3.5 sudah ada. Ok"])
+            expectEqual(decimal.0, ["Versi 3.5 sudah ada."], "splitDecimal sentences")
+            expectEqual(decimal.1, "Ok", "splitDecimal rest")
+
+            let chunked = split(["Hel", "lo! W", "orld."])
+            expectEqual(chunked.0, ["Hello!"], "splitChunked sentences")
+            expectEqual(chunked.1, "World.", "splitChunked rest")
+
+            expectEqual(split(["你好。今天好吗？"]).0, ["你好。", "今天好吗？"], "splitCJK")
+            expectEqual(split(["今、画面に地図があります。右上に"]).0, ["今、画面に地図があります。"], "splitJapanese")
+
+            let newlines = split(["a\n\nb"])
+            expectEqual(newlines.0, ["a"], "splitNewlines sentences")
+            expectEqual(newlines.1, "b", "splitNewlines rest")
+
+            // A POINT line is for the pointer, never spoken.
+            let point = split(["It's top right.\nPOINT {\"point_2d\":[900,40],\"label\":\"Wi-Fi\"}\n"])
+            expectEqual(point.0, ["It's top right."], "splitSkipsPointLine")
+            expectEqual(point.1, nil, "splitSkipsPointLine rest")
+        }
+
+        Harness.run("VoiceRanker") {
+            let samantha = VoiceInfo(identifier: "s", name: "Samantha", language: "en-US", quality: 1, isNovelty: false)
+            let daniel1 = VoiceInfo(identifier: "d", name: "Daniel", language: "en-GB", quality: 1, isNovelty: false)
+            let daniel2 = VoiceInfo(identifier: "d2", name: "Daniel", language: "en-GB", quality: 2, isNovelty: false)
+            let grandma = VoiceInfo(identifier: "g", name: "Grandma", language: "en-US", quality: 1, isNovelty: true)
+            let damayanti = VoiceInfo(identifier: "dm", name: "Damayanti", language: "id-ID", quality: 1, isNovelty: false)
+            let kyoko = VoiceInfo(identifier: "k", name: "Kyoko", language: "ja-JP", quality: 1, isNovelty: false)
+            let all = [samantha, daniel2, grandma, damayanti, kyoko]
+
+            expectEqual(VoiceRanker.best(for: "en", among: all, preferredRegion: "US"), daniel2, "rankQualityFirst")
+            expectEqual(VoiceRanker.best(for: "en", among: [samantha, daniel1], preferredRegion: "US"), samantha,
+                        "rankRegionTie")
+            expectEqual(VoiceRanker.best(for: "id", among: all, preferredRegion: nil), damayanti, "rankIndonesian")
+            expectEqual(VoiceRanker.best(for: "ja", among: all, preferredRegion: nil), kyoko, "rankJapanese")
+            expectEqual(VoiceRanker.best(for: "sw", among: all, preferredRegion: nil), nil, "rankMissing")
+            expectEqual(VoiceRanker.best(for: "en", among: [grandma], preferredRegion: nil), nil, "rankOnlyNovelty")
+            expectEqual(VoiceRanker.best(for: "zh-CN", among: [samantha], preferredRegion: nil), nil, "rankTagWithRegion")
+
+            // Found on this Mac: a compiled app sees only q1 English voices, and "super-compact"
+            // copies sound worse than "compact" ones; name order alone picked super-compact Daniel.
+            let samCompact = VoiceInfo(identifier: "com.apple.voice.compact.en-US.Samantha", name: "Samantha",
+                                       language: "en-US", quality: 1, isNovelty: false)
+            let danSuper = VoiceInfo(identifier: "com.apple.voice.super-compact.en-GB.Daniel", name: "Daniel",
+                                     language: "en-GB", quality: 1, isNovelty: false)
+            expectEqual(VoiceRanker.best(for: "en", among: [danSuper, samCompact], preferredRegion: "ID"), samCompact,
+                        "rankCompactOverSuperCompact")
+
+            // Then legacy MacinTalk voices (Fred…) won on the alphabet; they rank below modern ones.
+            let fred = VoiceInfo(identifier: "com.apple.speech.synthesis.voice.Fred", name: "Fred",
+                                 language: "en-US", quality: 1, isNovelty: false)
+            expectEqual(VoiceRanker.best(for: "en", among: [fred, danSuper, samCompact], preferredRegion: "ID"),
+                        samCompact, "rankModernOverLegacy")
+            expectEqual(VoiceRanker.best(for: "en", among: [fred, danSuper], preferredRegion: "ID"),
+                        danSuper, "rankSuperCompactOverLegacy")
+
+            // Found on this Mac: Eloquence voices (Eddy, Grandma, Rocko…) lack the novelty trait.
+            expect(VoiceRanker.isUnsuitable(identifier: "com.apple.eloquence.ja-JP.Eddy", noveltyTrait: false),
+                   "unsuitableEloquence")
+            expect(VoiceRanker.isUnsuitable(identifier: "com.apple.speech.synthesis.voice.Bubbles", noveltyTrait: true),
+                   "unsuitableNovelty")
+            expect(!VoiceRanker.isUnsuitable(identifier: "com.apple.voice.compact.ja-JP.Kyoko", noveltyTrait: false),
+                   "suitableKyoko")
+            expectEqual(VoiceRanker.missingVoiceMessage(languageName: "Japanese"),
+                        "No Japanese voice is installed. Add one in System Settings → Accessibility → Spoken Content → System voice → Manage Voices…",
+                        "missingVoiceMessage")
+        }
+    }
+}
