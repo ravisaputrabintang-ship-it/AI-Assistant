@@ -106,6 +106,21 @@ enum LLMChecks {
             }
         }
 
+        Harness.run("NetworkPolicy") {
+            let g = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/x:streamGenerateContent")!
+            expect(NetworkPolicy.isAllowed(g, internetAllowed: true), "policyGeminiWhenAllowed")
+            expect(!NetworkPolicy.isAllowed(g, internetAllowed: false), "policyGeminiBlockedWhenOff")
+            expect(!NetworkPolicy.isAllowed(URL(string: "http://generativelanguage.googleapis.com/x")!, internetAllowed: true),
+                   "policyGeminiNeedsHTTPS")
+            expect(!NetworkPolicy.isAllowed(URL(string: "https://evil.example.com/x")!, internetAllowed: true),
+                   "policyOtherHostBlocked")
+            expect(!NetworkPolicy.isAllowed(URL(string: "https://generativelanguage.googleapis.com.evil.com/x")!, internetAllowed: true),
+                   "policyLookalikeBlocked")
+            expect(NetworkPolicy.isAllowed(URL(string: "http://127.0.0.1:11434/api/chat")!, internetAllowed: false),
+                   "policyLocalhostAlways")
+            expect(!LocalOnly.isAllowed(g), "localOnlyStillBlocksGemini")
+        }
+
         Harness.run("NDJSONLineBuffer") {
             var b = NDJSONLineBuffer()
             expectEqual(b.append(Data("{\"a\":1}\n{\"b\"".utf8)).count, 1, "ndjsonSplit first")
