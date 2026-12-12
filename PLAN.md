@@ -368,3 +368,21 @@ preferred-language bias for Indonesian vs Malay.
 The user chose the 2b model after the M5 measurements (docs/measurements/prefix-cache.md): on this 8 GB M1 the
 4b model runs 30% on the CPU and needs 13–22 s to read a new screenshot; 2b runs fully on the GPU (~6 s, and it
 can overlap with speaking via prewarm). 4b stays available as a setting for slower, more careful answers.
+
+### Design reference: chat box (2026-12-12)
+
+If Pip ever gets a typed chat box, it follows the user's reference image `docs/design/chat-box-reference.webp`:
+a wide rounded box in gold/yellow with thick hand-drawn black outlines (watercolour texture), a small gold crown
+on the top-left corner, placeholder text top-left, an expand icon top-right, and along the bottom a round "+"
+button, black pill buttons ("Share screen", a model/mode picker), a mic icon and a round waveform (voice) button
+on the right. v1 has no chat box (voice + cursor bubble only), so nothing is built from it yet.
+
+### Finding: whisper misjudges this user's language by voice (2026-12-12)
+
+On the user's real clips whisper's sound-based guess was wrong both ways: English judged Indonesian at 96% (text
+still came out English), Indonesian judged English at 33% (misheard). Listening to the whole 30 s window was worse
+(guessed Russian) and 3.5× slower. Fix (`LanguageCheck`): (1) Apple's on-device text detector overrules whisper
+when the written text is ≥90% one of the user's other languages; (2) when whisper's top guess is under 40%, the
+clip is transcribed again in the home language (first system language Pip speaks; here `id`) and kept only if
+the text really is in that language. Replaying all 21 saved clips: both failures fixed, no other clip changed.
+Cost: +~3 s only on unsure clips. The 40% line sits between two real clips (33% wrong, 51% right): thin evidence.

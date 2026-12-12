@@ -22,7 +22,8 @@ public enum WhisperError: Error, CustomStringConvertible {
 
 /// Thin wrapper over whisper.cpp's C API (Homebrew libwhisper 1.9.6).
 /// One context, used from one call at a time: whisper_full on a shared context isn't thread-safe.
-public final class WhisperEngine {
+/// @unchecked Sendable: every call into whisper holds `lock`.
+public final class WhisperEngine: @unchecked Sendable {
     private let ctx: OpaquePointer
     private let threads: Int32
     private let lock = NSLock()
@@ -116,6 +117,13 @@ public final class WhisperEngine {
     /// audio and run faster, at some accuracy risk. Exposed for measurement (pipctl stt --audio-ctx).
     public func transcribe(_ samples: [Float], language: String,
                            audioContext: Int32 = 0) throws -> (text: String, noSpeechProb: Float?) {
+        let r = try transcribeScored(samples, language: language, audioContext: audioContext)
+        return (r.text, r.noSpeechProb)
+    }
+
+    /// Like `transcribe`, plus the mean probability of the text tokens whisper chose (0–1).
+    public func transcribeScored(_ samples: [Float], language: String, audioContext: Int32 = 0) throws
+        -> (text: String, noSpeechProb: Float?, meanTokenProb: Float?) {
         lock.lock(); defer { lock.unlock() }
         var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         params.n_threads = threads
@@ -141,11 +149,19 @@ public final class WhisperEngine {
 
         var text = ""
         var noSpeech: Float?
+        var pSum: Float = 0
+        var pCount = 0
+        let eot = whisper_token_eot(ctx)
         for i in 0..<whisper_full_n_segments(ctx) {
             if let seg = whisper_full_get_segment_text(ctx, i) { text += String(cString: seg) }
             let p = whisper_full_get_segment_no_speech_prob(ctx, i)
             noSpeech = min(noSpeech ?? p, p)
+            for t in 0..<whisper_full_n_tokens(ctx, i) where whisper_full_get_token_id(ctx, i, t) < eot {
+                pSum += whisper_full_get_token_p(ctx, i, t)
+                pCount += 1
+            }
         }
-        return (text.trimmingCharacters(in: .whitespacesAndNewlines), noSpeech)
+        return (text.trimmingCharacters(in: .whitespacesAndNewlines), noSpeech,
+                pCount > 0 ? pSum / Float(pCount) : nil)
     }
 }

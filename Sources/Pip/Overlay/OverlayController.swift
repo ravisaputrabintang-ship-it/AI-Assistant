@@ -7,6 +7,8 @@ enum BubblePhase: Equatable {
     case listening
     case transcribing
     case heard(text: String, language: String)
+    case thinking(language: String)
+    case answer(text: String, language: String)
     case message(String)
 }
 
@@ -36,6 +38,8 @@ struct BubbleView: View {
         case .listening: Image(systemName: "waveform").foregroundStyle(.red)
         case .transcribing: ProgressView().controlSize(.small)
         case .heard: Image(systemName: "text.bubble").foregroundStyle(.blue)
+        case .thinking: ProgressView().controlSize(.small)
+        case .answer: Image(systemName: "sparkles").foregroundStyle(.purple)
         case .message: Image(systemName: "info.circle").foregroundStyle(.secondary)
         }
     }
@@ -53,6 +57,15 @@ struct BubbleView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Heard · \(language)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 Text(text).font(.system(size: 14)).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+            }
+        case .thinking(let language):
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Thinking… · \(language)").font(.system(size: 13, weight: .semibold))
+            }
+        case .answer(let text, let language):
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Pip · \(language)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                Text(text).font(.system(size: 14)).lineLimit(10).fixedSize(horizontal: false, vertical: true)
             }
         case .message(let text):
             Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)

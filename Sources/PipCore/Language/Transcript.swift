@@ -6,6 +6,8 @@ public struct Transcript: Sendable, Equatable {
     public var noSpeechProb: Float?
     public var topLanguages: [(String, Float)]
     public var ms: Int
+    /// Why the language differs from whisper's guess, if it does ("text", "unsure→home"); for the log.
+    public var reason: String?
 
     public init(text: String, language: String, overridden: Bool, noSpeechProb: Float?,
                 topLanguages: [(String, Float)], ms: Int) {
@@ -19,7 +21,7 @@ public struct Transcript: Sendable, Equatable {
 
     public static func == (lhs: Transcript, rhs: Transcript) -> Bool {
         lhs.text == rhs.text && lhs.language == rhs.language && lhs.overridden == rhs.overridden
-            && lhs.noSpeechProb == rhs.noSpeechProb && lhs.ms == rhs.ms
+            && lhs.noSpeechProb == rhs.noSpeechProb && lhs.ms == rhs.ms && lhs.reason == rhs.reason
             && lhs.topLanguages.elementsEqual(rhs.topLanguages, by: { $0.0 == $1.0 && $0.1 == $1.1 })
     }
 }

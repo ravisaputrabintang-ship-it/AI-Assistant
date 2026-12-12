@@ -8,6 +8,7 @@ enum PipLogBridge {
     static func error(_ message: String) { PipLog.error(message) }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = PipSettings()
     private var statusItem: NSStatusItem!
@@ -21,6 +22,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let sttQueue = DispatchQueue(label: "local.pip.stt", qos: .userInitiated)
     private var recognizer: SpeechRecognizer?
     private let overlay = OverlayController()
+    private let ollama = OllamaClient()
+    private let speaker = Speaker()
+    private var answerTask: Task<Void, Never>?
+    private var releasedAt: ContinuousClock.Instant?
+    private var isTranscribing = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = self.settings
@@ -39,9 +45,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AudioRecorder.warmUp()
         }
         loadRecognizer()
+        warmModel()
+        speaker.onFirstAudio = { [weak self] in
+            guard let self, let t = self.releasedAt else { return }
+            PipLog.info("latency release→first_audio=\(Self.ms(ContinuousClock.now - t))ms")
+        }
+        speaker.onFinished = { [weak self] in
+            guard let self, self.answerTask == nil, !self.isRecording else { return }
+            self.overlay.show(self.lastAnswerPhase ?? .message(""), hideAfter: 4)
+        }
         let recorder = self.recorder
         overlay.levelProvider = { recorder.level }
         if CommandLine.arguments.contains("--bubble-demo") { runBubbleDemo() }
+        if let i = CommandLine.arguments.firstIndex(of: "--replay"), i + 1 < CommandLine.arguments.count {
+            runReplay(path: CommandLine.arguments[i + 1])
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, let button = self.statusItem.button else { return }
@@ -78,10 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pressedAt = .now
         setIcon(active: true)
         PipLog.info("hotkey down")
+        interruptAnswer()
 
         switch Permissions.microphone() {
         case .granted:
             startRecording()
+            wakeModels()
         case .notAsked:
             // The system prompt appears now; this press doesn't record.
             updateStatusLine(state: "asking for microphone access")
@@ -101,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hotkeyUp() {
         let held = pressedAt.map { ContinuousClock.now - $0 } ?? .zero
         pressedAt = nil
+        releasedAt = .now
         setIcon(active: false)
         PipLog.info("hotkey up held=\(Self.ms(held))ms")
         guard isRecording else { return }
@@ -180,21 +201,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateStatusLine(state: "transcribing")
         overlay.show(.transcribing)
+        isTranscribing = true
         let preferred = settings.preferredLanguages
+        let home = LanguageCheck.homeLanguage(systemLanguages: Locale.preferredLanguages, preferred: preferred)
         let rms = AudioMath.rms(clip.samples[...])
         sttQueue.async { [weak self] in
             var phase = BubblePhase.message("Sorry, I didn't catch that.")
+            var heard: Transcript?
             do {
-                if let t = try recognizer.recognize(clip, preferred: preferred) {
+                if let t = try recognizer.recognize(clip, preferred: preferred, home: home) {
                     let top = t.topLanguages.map { "\($0.0)=\(String(format: "%.2f", $0.1))" }.joined(separator: " ")
                     if MadeUpPhraseFilter.isLikelyMadeUp(t.text, rms: rms) {
                         PipLog.info("stt dropped likely made-up phrase (rms=\(String(format: "%.4f", rms))) ms=\(t.ms)")
                         PipLog.debug("dropped transcript: \(t.text)")
                     } else {
-                        PipLog.info("stt lang=\(t.language)\(t.overridden ? " (overridden)" : "") top=[\(top)] "
+                        PipLog.info("stt lang=\(t.language)\(t.overridden ? " (overridden\(t.reason.map { ": " + $0 } ?? ""))" : "") top=[\(top)] "
                                     + "chars=\(t.text.count) ms=\(t.ms)")
                         PipLog.debug("transcript: \(t.text)")
                         phase = .heard(text: t.text, language: LanguageInfo.englishName(for: t.language))
+                        heard = t
                     }
                 } else {
                     PipLog.info("stt: no speech")
@@ -204,14 +229,161 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 phase = .message("Speech recognition failed. See ~/Library/Logs/Pip/pip.log.")
             }
             DispatchQueue.main.async {
-                self?.updateStatusLine(state: "idle")
-                if case .heard = phase {
-                    self?.overlay.show(phase, hideAfter: 8)
+                guard let self else { return }
+                self.isTranscribing = false
+                if let t = self.releasedAt { PipLog.info("latency release→stt_done=\(Self.ms(ContinuousClock.now - t))ms") }
+                if let heard {
+                    self.answer(heard)
                 } else {
-                    self?.overlay.show(phase, hideAfter: 3)
+                    self.updateStatusLine(state: "idle")
+                    self.overlay.show(phase, hideAfter: 3)
                 }
             }
         }
+    }
+
+    // MARK: Answer
+
+    private var lastAnswerPhase: BubblePhase?
+
+    /// Loads the model into memory at launch, so the first question isn't a cold start (~11 s).
+    private func warmModel() {
+        let client = ollama, model = settings.model
+        Task {
+            guard await client.isRunning() else {
+                PipLog.error("Ollama isn't running at launch")
+                return
+            }
+            let started = ContinuousClock.now
+            var options = ChatOptions(num_predict: 1)
+            options.temperature = 0
+            let request = ChatRequest(model: model, messages: [ChatMessage(role: "user", content: "hi")], options: options)
+            do {
+                for try await _ in client.chat(request) {}
+                PipLog.info("model \(model) warm in \(Self.ms(ContinuousClock.now - started))ms")
+            } catch let e as OllamaError {
+                PipLog.error("model warm-up failed: \(e.userMessage)")
+            } catch {
+                PipLog.error("model warm-up failed: \(error)")
+            }
+        }
+    }
+
+    /// Called at key press: brings both models back into memory while the user talks.
+    /// On this 8 GB Mac macOS swaps them out when Pip sits idle; without this, speech-to-text took
+    /// 8.8 s instead of 2.8 s and the first word 7.1 s instead of 0.7 s (log, 2026-12-12).
+    /// The model warm-up uses the same system prompt as the real question, so Ollama keeps it cached.
+    private func wakeModels() {
+        if let recognizer {
+            sttQueue.async { PipLog.info("whisper wake \(recognizer.wake())ms") }
+        }
+        let client = ollama, model = settings.model
+        var warm = PromptBuilder.messages(history: [], userText: "", languageName: "English",
+                                          imageBase64: nil, placement: .afterImage)
+        warm[warm.count - 1].content = ""
+        let request = ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))
+        Task {
+            let started = ContinuousClock.now
+            do {
+                for try await _ in client.chat(request) {}
+                PipLog.info("model wake \(Self.ms(ContinuousClock.now - started))ms")
+            } catch {
+                PipLog.info("model wake failed: \((error as? OllamaError)?.userMessage ?? "\(error)")")
+            }
+        }
+    }
+
+    /// Development aid (`open build/Pip.app --args --replay clip.wav`): plays a saved recording
+    /// through the whole pipeline 5 times, as if the keys were held for the clip's length,
+    /// so latency can be measured without a person. Speaks the answers aloud.
+    private func runReplay(path: String) {
+        Task { @MainActor [weak self] in
+            guard let clip = try? AudioFileIO.load(URL(fileURLWithPath: path)) else {
+                PipLog.error("replay: can't read \(path)"); return
+            }
+            while self?.recognizer == nil { try? await Task.sleep(for: .milliseconds(200)) }
+            try? await Task.sleep(for: .seconds(8))   // let the launch warm-up finish
+            for run in 1...5 {
+                guard let self else { return }
+                PipLog.info("replay run \(run) \((path as NSString).lastPathComponent)")
+                self.interruptAnswer()
+                self.wakeModels()
+                try? await Task.sleep(for: .seconds(clip.duration))
+                self.releasedAt = .now
+                self.transcribe(AudioMath.trimSilence(clip))
+                while self.answerTask != nil || self.speaker.isSpeaking || self.isTranscribing {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            PipLog.info("replay done")
+        }
+    }
+
+    /// Streams the model's reply into the bubble and speaks it sentence by sentence.
+    /// No screenshot yet (M4); the language goes after the question (.afterImage, as adopted in M5).
+    private func answer(_ t: Transcript) {
+        let language = LanguageInfo.englishName(for: t.language)
+        updateStatusLine(state: "thinking")
+        overlay.show(.thinking(language: language))
+        let messages = PromptBuilder.messages(history: [], userText: t.text, languageName: language,
+                                              imageBase64: nil, placement: .afterImage)
+        let request = ChatRequest(model: settings.model, messages: messages)
+        let client = ollama
+        let code = t.language
+        lastAnswerPhase = nil
+
+        answerTask = Task { @MainActor [weak self] in
+            var reply = ""
+            var splitter = SentenceSplitter()
+            var gotToken = false
+            do {
+                for try await chunk in client.chat(request) {
+                    guard let self, let piece = chunk.message?.content, !piece.isEmpty else { continue }
+                    if !gotToken {
+                        gotToken = true
+                        if let r = self.releasedAt { PipLog.info("latency release→first_token=\(Self.ms(ContinuousClock.now - r))ms") }
+                    }
+                    reply += piece
+                    let phase = BubblePhase.answer(text: Self.visibleText(reply), language: language)
+                    self.lastAnswerPhase = phase
+                    self.overlay.show(phase)
+                    for sentence in splitter.consume(piece) { self.speaker.enqueue(sentence, languageCode: code) }
+                }
+                guard let self, !Task.isCancelled else { return }
+                if let rest = splitter.finish() { self.speaker.enqueue(rest, languageCode: code) }
+                PipLog.info("answer done chars=\(reply.count)")
+                PipLog.debug("reply: \(reply)")
+                self.answerTask = nil
+                self.updateStatusLine(state: self.speaker.isSpeaking ? "speaking" : "idle")
+                if !self.speaker.isSpeaking { self.overlay.show(self.lastAnswerPhase ?? .message(""), hideAfter: 8) }
+            } catch is CancellationError {
+                PipLog.info("answer interrupted by the user")
+            } catch {
+                guard let self else { return }
+                self.answerTask = nil
+                let message = (error as? OllamaError)?.userMessage ?? "Something went wrong: \(error.localizedDescription)"
+                PipLog.error("answer failed: \(message)")
+                self.updateStatusLine(state: "idle")
+                self.overlay.show(.message(message), hideAfter: 8)
+            }
+        }
+    }
+
+    /// Stops any answer in progress (pressing the hotkey again interrupts Pip).
+    private func interruptAnswer() {
+        if answerTask != nil || speaker.isSpeaking { PipLog.info("interrupting the current answer") }
+        answerTask?.cancel()
+        answerTask = nil
+        speaker.stop()
+    }
+
+    /// The reply as shown in the bubble: without the POINT line (that's for the pointer).
+    static func visibleText(_ reply: String) -> String {
+        reply.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("POINT") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func startRecording() {
@@ -229,11 +401,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func ms(_ d: Duration) -> Int {
+    nonisolated private static func ms(_ d: Duration) -> Int {
         Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
     }
 
-    private static func timestamp() -> String {
+    nonisolated private static func timestamp() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss-SSS"
         return f.string(from: Date())

@@ -25,6 +25,20 @@ enum TTSChecks {
             expectEqual(split(["你好。今天好吗？"]).0, ["你好。", "今天好吗？"], "splitCJK")
             expectEqual(split(["今、画面に地図があります。右上に"]).0, ["今、画面に地図があります。"], "splitJapanese")
 
+            // First piece breaks early at a clause mark, so speech starts sooner (user: "voice sounds late").
+            let early = split(["The capital of Japan is Tokyo, a very large city. Osaka is also big, and busy. "])
+            expectEqual(early.0, ["The capital of Japan is Tokyo,", "a very large city.", "Osaka is also big, and busy."],
+                        "splitFirstClauseEarly")
+            expectEqual(split(["Yes, it is Tokyo. "]).0, ["Yes, it is Tokyo."], "splitShortClauseKept")
+            expectEqual(split(["Japan doesn’t raise the capital — it’s already Tokyo. "]).0,
+                        ["Japan doesn’t raise the capital —", "it’s already Tokyo."], "splitFirstClauseDash")
+            expectEqual(split(["There are about 1,000,000 people living there in total, roughly. "]).0,
+                        ["There are about 1,000,000 people living there in total,", "roughly."], "splitThousandsKept")
+            expectEqual(split(["東京は日本の首都で、とても大きな都市です。"]).0,
+                        ["東京は日本の首都で、", "とても大きな都市です。"], "splitFirstClauseJapanese")
+            expectEqual(split(["The capital of Japan is Tok", "yo, a very large city."]).0,
+                        ["The capital of Japan is Tokyo,"], "splitFirstClauseChunked")
+
             let newlines = split(["a\n\nb"])
             expectEqual(newlines.0, ["a"], "splitNewlines sentences")
             expectEqual(newlines.1, "b", "splitNewlines rest")

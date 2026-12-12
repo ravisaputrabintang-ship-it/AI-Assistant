@@ -2,8 +2,9 @@ import AVFoundation
 import PipCore
 
 /// Speaks sentences as they arrive, in the voice that best fits the language.
-/// Use from the main thread.
-public final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
+/// Main thread only (AVSpeechSynthesizer isn't thread-safe).
+@MainActor
+public final class Speaker: NSObject, @preconcurrency AVSpeechSynthesizerDelegate {
     private let synth = AVSpeechSynthesizer()
     private var queued = 0
     private var startedSinceIdle = false

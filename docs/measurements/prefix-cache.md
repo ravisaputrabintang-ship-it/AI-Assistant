@@ -49,3 +49,21 @@ release is whatever of the prewarm hasn't finished by then.
 Speech-to-text alone is ~2.8 s. With the 4b model a new screenshot needs 13–22 s, more than a question
 takes to ask, so it can't meet the target. The 2b model (~6 s per image, overlapped with speaking) is the
 only configuration measured here that might. To be confirmed end to end in M7/M10.
+
+## Voice delay on the user's Mac (2026-12-12)
+
+The user said the voice "sounds late". Log of their test: speech-to-text 8.8 s (normally 2.8 s), first word
+7.1 s (normally 0.7 s). Cause: memory. 9% free, 6.7 GB swapped; `top` showed llama-server's 2.65 GB almost all
+compressed, so both models had to be brought back from swap after sitting idle.
+
+Fixes:
+- Wake both models at key press (whisper: encoder pass on 1 s of silence, ~0.75 s; Ollama: 1-token request with
+  the same system prompt, 0.4–2.2 s), overlapping the user's talking.
+- The first spoken piece may end at a clause mark (≥24 chars, ≥10 for CJK), so speech starts sooner.
+
+`--replay` of the user's 1.9 s English clip, 5 runs, release → first audio: 6121, 3910, 4291, 5591, 3870 ms
+(3 of 5 under 5 s). Speech-to-text is now the biggest piece (~3.0 s).
+
+Tried and rejected: whisper audio_ctx 512 for clips under 10 s. Transcription 0.7 s instead of 2.2 s, but it
+changed the user's real transcripts ("12x7" → "I shall do a blessed kind of two"; "What's on my screen now?" →
+"It's on my screen now."). Full window kept.

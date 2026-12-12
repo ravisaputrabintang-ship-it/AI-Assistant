@@ -22,11 +22,15 @@ func ms(_ d: Duration) -> Int {
 
 func stt(_ args: [String]) throws {
     var langs = PipSettings.defaultLanguages
+    var homeArg: String?
     var files: [String] = []
     var i = 0
     while i < args.count {
         if args[i] == "--langs", i + 1 < args.count {
             langs = args[i + 1].split(separator: ",").map(String.init)
+            i += 2
+        } else if args[i] == "--home", i + 1 < args.count {
+            homeArg = args[i + 1] == "none" ? "" : args[i + 1]
             i += 2
         } else {
             files.append(args[i])
@@ -34,22 +38,24 @@ func stt(_ args: [String]) throws {
         }
     }
     guard !files.isEmpty else { usage() }
+    let home = homeArg.map { $0.isEmpty ? nil : $0 }
+        ?? LanguageCheck.homeLanguage(systemLanguages: Locale.preferredLanguages, preferred: langs)
 
     WhisperEngine.silenceLogs()
     let loadStart = ContinuousClock.now
     let recognizer = try SpeechRecognizer()
-    print("model loaded in \(ms(ContinuousClock.now - loadStart))ms; preferred=\(langs.joined(separator: ","))")
+    print("model loaded in \(ms(ContinuousClock.now - loadStart))ms; preferred=\(langs.joined(separator: ",")) home=\(home ?? "none")")
 
     for file in files {
         let clip = AudioMath.trimSilence(try AudioFileIO.load(URL(fileURLWithPath: file)))
         let name = (file as NSString).lastPathComponent
-        guard let t = try recognizer.recognize(clip, preferred: langs) else {
+        guard let t = try recognizer.recognize(clip, preferred: langs, home: home) else {
             print("\(name): (no speech) clip=\(String(format: "%.2f", clip.duration))s")
             continue
         }
         let top = t.topLanguages.map { "\($0.0)=\(String(format: "%.2f", $0.1))" }.joined(separator: " ")
         let ns = t.noSpeechProb.map { String(format: "%.2f", $0) } ?? "-"
-        print("\(name): lang=\(t.language)\(t.overridden ? " (overridden)" : "") top=[\(top)] "
+        print("\(name): lang=\(t.language)\(t.overridden ? " (overridden\(t.reason.map { ": " + $0 } ?? ""))" : "") top=[\(top)] "
               + "noSpeech=\(ns) clip=\(String(format: "%.2f", clip.duration))s stt=\(t.ms)ms")
         print("  text: \(t.text)")
     }
@@ -61,6 +67,7 @@ func sttProfile(_ args: [String]) throws {
     var model = AppPaths.modelsDir().appendingPathComponent(SpeechRecognizer.modelFileName).path
     var audioCtx: Int32 = 0
     var runs = 1
+    var forced: String?
     var files: [String] = []
     var i = 0
     while i < args.count {
@@ -68,6 +75,7 @@ func sttProfile(_ args: [String]) throws {
         case "--model" where i + 1 < args.count: model = args[i + 1]; i += 2
         case "--audio-ctx" where i + 1 < args.count: audioCtx = Int32(args[i + 1]) ?? 0; i += 2
         case "--runs" where i + 1 < args.count: runs = Int(args[i + 1]) ?? 1; i += 2
+        case "--force-lang" where i + 1 < args.count: forced = args[i + 1]; i += 2
         default: files.append(args[i]); i += 1
         }
     }
@@ -84,11 +92,13 @@ func sttProfile(_ args: [String]) throws {
             let a = ContinuousClock.now
             let probs = try engine.detectLanguage(clip.samples)
             let b = ContinuousClock.now
-            let lang = probs.max(by: { $0.value < $1.value })?.key ?? "en"
-            let (text, _) = try engine.transcribe(clip.samples, language: lang, audioContext: audioCtx)
+            let lang = forced ?? probs.max(by: { $0.value < $1.value })?.key ?? "en"
+            let r = try engine.transcribeScored(clip.samples, language: lang, audioContext: audioCtx)
             let c = ContinuousClock.now
+            let top = probs.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key)=\(String(format: "%.2f", $0.value))" }
             print("\((file as NSString).lastPathComponent) run\(run): detect=\(ms(b - a))ms "
-                  + "transcribe=\(ms(c - b))ms total=\(ms(c - a))ms lang=\(lang) text=\(text)")
+                  + "transcribe=\(ms(c - b))ms total=\(ms(c - a))ms audio=[\(top.joined(separator: " "))] lang=\(lang) "
+                  + "p=\(r.meanTokenProb.map { String(format: "%.3f", $0) } ?? "-") text=\(r.text)")
         }
     }
 }
@@ -153,6 +163,7 @@ func ask(_ args: [String]) async throws {
           + "eval_count=\(last?.eval_count.map(String.init) ?? "-") total=\(ms(ContinuousClock.now - start))ms")
 }
 
+@MainActor
 func voices(_ args: [String]) {
     var langs = PipSettings.defaultLanguages
     if let i = args.firstIndex(of: "--langs"), i + 1 < args.count { langs = args[i + 1].split(separator: ",").map(String.init) }
@@ -169,6 +180,7 @@ func voices(_ args: [String]) {
 }
 
 /// Speaks text; with --stream it arrives 20 characters every 50 ms, like a model's reply.
+@MainActor
 func say(_ args: [String]) {
     var lang = "en"
     var stream = false
