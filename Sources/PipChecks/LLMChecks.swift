@@ -178,3 +178,36 @@ enum LLMChecks {
         }
     }
 }
+
+enum RepetitionChecks {
+    static func run() {
+        Harness.run("RepetitionGuard") {
+            // The user's real case (12/12): the model went round in circles for 30 s.
+            let loop = (["tomu", "tumbuh", "kaki", "tangan", "wajah", "hati", "jiwa", "nafas", "suara", "cinta", "mata", "rasa"])
+                .map { "satu \($0) satu raba" }.joined(separator: "\n")
+            expect(RepetitionGuard.isLooping(loop), "repeatCatchesSatuRaba")
+            expect(RepetitionGuard.isLooping(String(repeating: "Ha! ", count: 45)), "repeatCatchesSameWord")
+            expect(RepetitionGuard.isLooping(String(repeating: "はい、", count: 30)), "repeatCatchesJapanese")
+            expect(RepetitionGuard.isLooping("Okay.\nOkay.\nOkay.\nOkay."), "repeatCatchesSameShortLine")
+
+            // Normal answers must never be cut.
+            let en = "The capital of Japan is Tokyo. It has been the seat of government since 1868, when the emperor moved "
+                + "there from Kyoto. Today the greater Tokyo area is home to about thirty seven million people, which makes "
+                + "it the largest metropolitan area in the world. You can reach it from most big cities by train or plane."
+            let id = "Ibu kota Jepang adalah Tokyo. Kota ini menjadi pusat pemerintahan sejak tahun 1868, saat kaisar pindah "
+                + "dari Kyoto. Sekarang wilayah Tokyo dan sekitarnya dihuni sekitar tiga puluh tujuh juta orang, jadi ini "
+                + "kawasan kota terbesar di dunia. Anak-anak sekolah di sana belajar bahasa Inggris dan bahasa Jepang."
+            let ja = "日本の首都は東京です。一八六八年に天皇が京都から移ってから、政治の中心になりました。今では首都圏に"
+                + "約三千七百万人が住んでいて、世界で一番大きな都市圏です。新幹線や飛行機で多くの都市から行けます。"
+            let steps = "1. Klik tombol Pengaturan.\n2. Klik tombol Privasi.\n3. Klik tombol Mikrofon.\n4. Nyalakan Pip.\n"
+                + "5. Klik tombol Kembali.\n6. Klik tombol Selesai."
+            let math = "1 + 1 = 2, 2 + 2 = 4, 3 + 3 = 6, 4 + 4 = 8, 5 + 5 = 10, 6 + 6 = 12, 7 + 7 = 14, 8 + 8 = 16."
+            for (name, text) in [("En", en), ("Id", id), ("Ja", ja), ("Steps", steps), ("Math", math)] {
+                // Check every prefix, as the guard runs on each streamed piece.
+                var cut = false
+                for end in text.indices where RepetitionGuard.isLooping(String(text[..<end])) { cut = true; break }
+                expect(!cut, "repeatKeepsNormal\(name)")
+            }
+        }
+    }
+}

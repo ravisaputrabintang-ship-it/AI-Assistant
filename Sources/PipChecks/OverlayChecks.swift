@@ -30,6 +30,29 @@ enum OverlayChecks {
             expectEqual(t, CGPoint(x: 0, y: 0), "placementClamped")
         }
 
+        Harness.run("BubblePlacementSides") {
+            let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let size = CGSize(width: 300, height: 80)
+            // Flipped left near the right edge; moving back a little does not flip it straight back.
+            let a = BubblePlacement.place(mouse: CGPoint(x: 1150, y: 500), size: size, visibleFrame: screen,
+                                          previous: .init(left: false, above: false))
+            expect(a.side.left, "sidesFlipLeftAtEdge")
+            let b = BubblePlacement.place(mouse: CGPoint(x: 1100, y: 500), size: size, visibleFrame: screen, previous: a.side)
+            expect(b.side.left, "sidesStayLeftNearEdge")
+            expectEqual(b.origin, CGPoint(x: 780, y: 400), "sidesStayLeftOrigin")
+            // Well away from the edge it goes back to the right.
+            let c = BubblePlacement.place(mouse: CGPoint(x: 900, y: 500), size: size, visibleFrame: screen, previous: b.side)
+            expect(!c.side.left, "sidesBackRightWithRoom")
+            // Same for above/below near the bottom.
+            let d = BubblePlacement.place(mouse: CGPoint(x: 500, y: 90), size: size, visibleFrame: screen,
+                                          previous: .init(left: false, above: false))
+            expect(d.side.above, "sidesFlipUpAtBottom")
+            let e = BubblePlacement.place(mouse: CGPoint(x: 500, y: 130), size: size, visibleFrame: screen, previous: d.side)
+            expect(e.side.above, "sidesStayAboveNearBottom")
+            let f = BubblePlacement.place(mouse: CGPoint(x: 500, y: 300), size: size, visibleFrame: screen, previous: e.side)
+            expect(!f.side.above, "sidesBackBelowWithRoom")
+        }
+
         Harness.run("MadeUpPhraseFilter") {
             expect(MadeUpPhraseFilter.isLikelyMadeUp("Thank you.", rms: 0.0073), "filterQuietThankYou")
             expect(MadeUpPhraseFilter.isLikelyMadeUp("  thanks for watching! ", rms: 0.006), "filterQuietThanksForWatching")

@@ -313,7 +313,7 @@ Clips made with `say` are only a cleaner stand-in for real speech in automated t
 | R4 | Whisper labels Indonesian as Malay; short clips mis-detected | Preferred-language bias + fixed-language re-run (§9) |
 | R5 | Whisper invents text on silence | Voice detection model, minimum length, no-speech threshold |
 | R6 | `brew upgrade` changes `libwhisper` | Startup check with a clear message; README: `brew pin whisper.cpp ggml` |
-| R7 | Permissions reset after rebuilds (ad-hoc signing) | Personal Team signing once Xcode is installed, or a self-signed cert |
+| R7 | Permissions reset after rebuilds (ad-hoc signing) | Fixed 12/12: self-signed "Pip Local Signing" cert in the login keychain (scripts/make-signing-cert.sh, user's OK); build-app.sh signs with it |
 | R8 | macOS periodically asks again about Screen Recording | Can't be avoided; README explains it |
 | R9 | The model replies in the wrong language | Language name in the system prompt and again next to the question; tested per language |
 | R10 | ⌥Space taken by another app | ⌃⌥Space fallback (registration also tested OK). **Confirmed 2026-12-12 on this Mac**: Google's Gemini.app also binds ⌥Space for its own floating chat, so pressing it triggers both apps. Switched this install to ⌃⌥Space via `defaults write local.pip.Pip hotkey controlOptionSpace`. |

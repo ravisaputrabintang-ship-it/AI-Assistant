@@ -7,7 +7,9 @@ public enum LanguagePlacement: Sendable {
 
 public enum PromptBuilder {
     static let languageLine = "Always reply in the user's language: {language}."
-    static let general = "If the user mixes languages, answer in the main one. Keep answers short and spoken-style."
+    static let general = "If the user mixes languages, answer in the main one. Keep answers short and spoken-style. "
+        + "The question comes from speech recognition and may be misheard. If it makes no sense, "
+        + "say briefly that you didn't catch it and ask the user to say it again."
     static let screen = "You can see a screenshot of the user's screen. If asked where something is or to point, "
         + "end with one line: POINT {\"point_2d\":[x,y],\"label\":\"...\"} using 0–1000 coordinates of the screenshot."
 

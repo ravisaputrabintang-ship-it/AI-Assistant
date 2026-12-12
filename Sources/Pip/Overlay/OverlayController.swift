@@ -9,7 +9,7 @@ enum BubblePhase: Equatable {
     case heard(text: String, language: String)
     case thinking(language: String)
     case looking(language: String)
-    case answer(text: String, language: String)
+    case answer(text: String, language: String, heard: String)
     case message(String)
 }
 
@@ -28,10 +28,18 @@ struct BubbleView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .frame(maxWidth: 360, alignment: .leading)
+        // Answers keep one width while they stream in, so the bubble only grows downwards.
+        .frame(minWidth: isWide ? 360 : nil, maxWidth: 360, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.15)))
+    }
+
+    private var isWide: Bool {
+        switch model.phase {
+        case .answer, .heard: return true
+        default: return false
+        }
     }
 
     @ViewBuilder private var icon: some View {
@@ -65,9 +73,11 @@ struct BubbleView: View {
             }
         case .looking(let language):
             Text("Looking at your screen… · \(language)").font(.system(size: 13, weight: .semibold))
-        case .answer(let text, let language):
+        case .answer(let text, let language, let heard):
             VStack(alignment: .leading, spacing: 3) {
                 Text("Pip · \(language)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                // What Pip heard, so a misheard question is easy to spot.
+                Text("You: “\(heard)”").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                 Text(text).font(.system(size: 14)).lineLimit(10).fixedSize(horizontal: false, vertical: true)
             }
         case .message(let text):
@@ -93,13 +103,16 @@ private struct LevelBar: View {
 }
 
 /// A click-through bubble that follows the cursor. Never takes focus, appears on every Space
-/// and over full-screen apps.
+/// and over full-screen apps. Moves on every mouse event (not on a timer), and changes size and
+/// position in one step, so it doesn't stutter or jump while the cursor moves or text streams in.
 final class OverlayController {
     private let model = BubbleModel()
     private let panel: NSPanel
     private let host: NSHostingView<BubbleView>
-    private var timer: Timer?
+    private var levelTimer: Timer?
+    private var mouseMonitors: [Any] = []
     private var hideWork: DispatchWorkItem?
+    private var side = BubblePlacement.Side(left: false, above: false)
     /// Polled while listening, for the level bar.
     var levelProvider: () -> Float = { 0 }
 
@@ -116,6 +129,7 @@ final class OverlayController {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
+        panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 
@@ -132,9 +146,11 @@ final class OverlayController {
     func show(_ phase: BubblePhase, hideAfter: TimeInterval? = nil) {
         hideWork?.cancel()
         hideWork = nil
-        model.phase = phase
+        if model.phase != phase { model.phase = phase }
         if phase != .listening { model.level = 0 }
-        resizeAndPlace()
+        updateLevelTimer()
+        host.layoutSubtreeIfNeeded()
+        place(size: host.fittingSize)
         if !panel.isVisible {
             panel.orderFrontRegardless()
             startFollowing()
@@ -149,34 +165,58 @@ final class OverlayController {
     func hide() {
         hideWork?.cancel()
         hideWork = nil
-        timer?.invalidate()
-        timer = nil
+        stopFollowing()
+        levelTimer?.invalidate()
+        levelTimer = nil
         panel.orderOut(nil)
     }
 
+    /// Follows the cursor on mouse events. Global monitors get mouse moves from other apps
+    /// without any permission (only key events need Accessibility); the local one covers Pip's menu.
     private func startFollowing() {
-        timer?.invalidate()
-        let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            if self.model.phase == .listening { self.model.level = self.levelProvider() }
-            self.place()
+        stopFollowing()
+        let kinds: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: kinds, handler: { [weak self] _ in self?.place() }) {
+            mouseMonitors.append(g)
         }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        if let l = NSEvent.addLocalMonitorForEvents(matching: kinds, handler: { [weak self] e in self?.place(); return e }) {
+            mouseMonitors.append(l)
+        }
     }
 
-    private func resizeAndPlace() {
-        host.layoutSubtreeIfNeeded()
-        let size = host.fittingSize
-        panel.setContentSize(size)
-        place()
+    private func stopFollowing() {
+        mouseMonitors.forEach(NSEvent.removeMonitor)
+        mouseMonitors.removeAll()
     }
 
-    private func place() {
+    /// The level bar is the only thing that needs a timer, and only while listening.
+    private func updateLevelTimer() {
+        if model.phase == .listening {
+            guard levelTimer == nil else { return }
+            let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.model.level = self.levelProvider()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            levelTimer = t
+        } else {
+            levelTimer?.invalidate()
+            levelTimer = nil
+        }
+    }
+
+    /// Puts the bubble next to the cursor with one frame change (size and origin together).
+    private func place(size: CGSize? = nil) {
+        let size = size ?? panel.frame.size
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        guard let frame = screen?.visibleFrame else { return }
-        let origin = BubblePlacement.origin(mouse: mouse, size: panel.frame.size, visibleFrame: frame)
-        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        guard let visible = screen?.visibleFrame else { return }
+        let placed = BubblePlacement.place(mouse: mouse, size: size, visibleFrame: visible, previous: side)
+        side = placed.side
+        let target = NSRect(origin: placed.origin, size: size).integral
+        guard target != panel.frame else { return }
+        let resized = target.size != panel.frame.size
+        panel.setFrame(target, display: resized)
+        if resized { panel.invalidateShadow() }
     }
 }

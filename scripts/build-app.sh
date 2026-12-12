@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds Pip with SwiftPM and wraps it into build/Pip.app (ad-hoc signed).
+# Builds Pip with SwiftPM and wraps it into build/Pip.app, signed with the local
+# "Pip Local Signing" certificate if the login keychain has it, else ad-hoc.
 # Usage: scripts/build-app.sh [--debug]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,8 +18,16 @@ cp "$BIN_DIR/Pip" "$APP/Contents/MacOS/Pip"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-# Ad-hoc signature: changes on every build, so macOS may ask for permissions again
-# after a rebuild (PLAN.md R7). Stable signing comes with the Xcode project (M11).
-codesign --force --sign - "$APP"
+# A fixed certificate keeps the app's identity the same across rebuilds, so macOS keeps the
+# microphone and Screen Recording permissions (PLAN.md R7). Without it, sign ad-hoc: that
+# identity changes on every build and macOS asks again. scripts/make-signing-cert.sh makes it.
+IDENTITY="Pip Local Signing"
+if security find-certificate -c "$IDENTITY" >/dev/null 2>&1; then
+    codesign --force --sign "$IDENTITY" "$APP"
+    SIGNED_WITH="$IDENTITY"
+else
+    codesign --force --sign - "$APP"
+    SIGNED_WITH="ad-hoc (permissions reset on rebuild; run scripts/make-signing-cert.sh)"
+fi
 codesign --verify --strict "$APP"
-echo "Built $APP ($CONFIG)"
+echo "Built $APP ($CONFIG), signed: $SIGNED_WITH"

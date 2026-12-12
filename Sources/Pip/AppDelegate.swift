@@ -374,6 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var reply = ""
             var splitter = SentenceSplitter()
             var gotToken = false
+            var looped = false
             await prewarm?.value
             var shot = await capture?.value
             if shot != nil {
@@ -390,7 +391,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let messages = PromptBuilder.messages(history: [], userText: t.text, languageName: language,
                                                   imageBase64: shot?.base64, placement: .afterImage)
-            let request = ChatRequest(model: model, messages: messages)
+            // Spoken answers are short; the cap also bounds a reply that runs away.
+            let request = ChatRequest(model: model, messages: messages,
+                                      options: ChatOptions(num_predict: Self.answerTokenCap))
             do {
                 for try await chunk in client.chat(request) {
                     guard let self, let piece = chunk.message?.content, !piece.isEmpty else { continue }
@@ -399,13 +402,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if let r = self.releasedAt { PipLog.info("latency release→first_token=\(Self.ms(ContinuousClock.now - r))ms") }
                     }
                     reply += piece
-                    let phase = BubblePhase.answer(text: Self.visibleText(reply), language: language)
+                    if RepetitionGuard.isLooping(reply) {
+                        PipLog.info("answer stopped: the model was repeating itself")
+                        looped = true
+                        break
+                    }
+                    let phase = BubblePhase.answer(text: Self.visibleText(reply), language: language, heard: t.text)
                     self.lastAnswerPhase = phase
                     self.overlay.show(phase)
                     for sentence in splitter.consume(piece) { self.speaker.enqueue(sentence, languageCode: code) }
                 }
                 guard let self, !Task.isCancelled else { return }
-                if let rest = splitter.finish() { self.speaker.enqueue(rest, languageCode: code) }
+                if let rest = splitter.finish(), !looped { self.speaker.enqueue(rest, languageCode: code) }
                 PipLog.info("answer done chars=\(reply.count)")
                 PipLog.debug("reply: \(reply)")
                 self.answerTask = nil
@@ -423,6 +431,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+
+    /// Most tokens one answer may use (about 200 words).
+    static let answerTokenCap = 300
 
     /// Stops any answer in progress (pressing the hotkey again interrupts Pip).
     private func interruptAnswer() {
