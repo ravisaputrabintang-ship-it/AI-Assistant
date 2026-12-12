@@ -10,7 +10,9 @@ public enum ScreenRouter {
     You are a classifier. You never answer the question itself. You say whether answering it needs a \
     picture of the user's computer screen: "yes" if it is about something visible or open on the \
     computer (this page, this error, that button, an open app or document), "no" for general \
-    knowledge, maths, jokes, recipes, chat or advice. Reply with one word: yes or no.
+    knowledge, maths, jokes, recipes, chat or advice, and for writing or designing something new \
+    (a document, story, poem, poster) unless it is about something on the screen. Reply with one \
+    word: yes or no.
     """
 
     /// Worked examples as earlier turns: a 2b model ignored them inside the instructions and said
@@ -24,6 +26,9 @@ public enum ScreenRouter {
         ("冗談を言って", "no"),
         ("Tell me a joke.", "no"),
         ("Is there a typo here?", "yes"),
+        ("Write me a short story about a dog.", "no"),
+        ("Reply to this email for me.", "yes"),
+        ("Buatkan desain poster untuk acara musik.", "no"),
     ]
 
     static func wrap(_ question: String) -> String { "Question: \"\(question)\"\nNeeds the screen?" }
@@ -46,6 +51,22 @@ public enum ScreenRouter {
         case "no", "tidak": return false
         default: return nil
         }
+    }
+
+    /// Words that point at something (this, here, ini, この…) or name a part of an app (button,
+    /// tombol, ボタン…). A question with none of them is almost never about the screen, and the 2b
+    /// model says "yes" to many of those anyway (6 of 32 on 12/12, each costing 8–13 s), so it isn't asked.
+    static let pointingWords: Set<String> = [
+        "this", "these", "that", "those", "here", "open", "looking", "selected", "highlighted",
+        "button", "click", "tab", "window", "menu", "icon", "link", "error", "page", "app", "file",
+        "ini", "itu", "sini", "situ", "tombol", "klik", "halaman", "aplikasi", "jendela", "ikon", "tautan",
+    ]
+    static let pointingSubstrings = ["この", "これ", "ここ", "その", "それ", "そこ", "あの", "あれ",
+                                     "ボタン", "クリック", "ページ", "アプリ", "エラー", "メニュー", "タブ"]
+
+    public static func mightBeAboutScreen(_ question: String) -> Bool {
+        if obviouslyAboutScreen(question) || pointingSubstrings.contains(where: question.contains) { return true }
+        return question.lowercased().split(whereSeparator: { !$0.isLetter }).contains { pointingWords.contains(String($0)) }
     }
 
     public static func obviouslyAboutScreen(_ question: String) -> Bool {

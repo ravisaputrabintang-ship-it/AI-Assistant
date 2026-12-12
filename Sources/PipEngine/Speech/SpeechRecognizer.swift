@@ -40,13 +40,14 @@ public final class SpeechRecognizer: @unchecked Sendable {
         var language = decision.code
         var overridden = decision.overridden
         var reason: String?
-        var (text, noSpeech) = try engine.transcribe(clip.samples, language: language)
+        var (text, noSpeech, confidence) = try engine.transcribeScored(clip.samples, language: language)
 
         if let tryHome = LanguageCheck.homeLanguageToTry(probabilities: probabilities, chosen: language, home: home) {
-            let second = try engine.transcribe(clip.samples, language: tryHome)
+            let second = try engine.transcribeScored(clip.samples, language: tryHome)
             if LanguageCheck.acceptsHomeTranscript(home: tryHome, text: second.text,
                                                    hypotheses: TextLanguage.hypotheses(second.text, preferred: preferred)) {
-                (text, noSpeech, language, overridden, reason) = (second.text, second.noSpeechProb, tryHome, true, "unsure→home")
+                (text, noSpeech, confidence, language, overridden, reason) =
+                    (second.text, second.noSpeechProb, second.meanTokenProb, tryHome, true, "unsure→home")
             }
         }
         if let written = LanguageCheck.textLanguage(current: language, text: text,
@@ -64,6 +65,7 @@ public final class SpeechRecognizer: @unchecked Sendable {
         var t = Transcript(text: text, language: language, overridden: overridden,
                            noSpeechProb: noSpeech, topLanguages: Array(top), ms: ms)
         t.reason = reason
+        t.confidence = confidence
         return t
     }
 }

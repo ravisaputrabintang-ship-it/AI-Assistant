@@ -1,4 +1,5 @@
 import AVFoundation
+import Foundation
 import CoreGraphics
 
 /// Permission checks. The prompt UI arrives in M9.
@@ -27,4 +28,8 @@ public enum Permissions {
     /// Shows the system prompt the first time; after a denial macOS only allows it in System Settings.
     @discardableResult
     public static func requestScreenRecording() -> Bool { CGRequestScreenCaptureAccess() }
+
+    /// System Settings → Privacy & Security → Screen & System Audio Recording.
+    public static let screenRecordingSettingsURL =
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
 }

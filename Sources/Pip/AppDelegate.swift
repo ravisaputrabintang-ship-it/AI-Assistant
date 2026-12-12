@@ -31,6 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var captureTask: Task<Screenshot?, Never>?
     private var prewarmTask: Task<Void, Never>?
     private var askedForScreen = false
+    private var openedScreenSettings = false
+    /// Session memory (the last few turns, text only); New Chat or 10 idle minutes clear it.
+    private var history = ChatHistory()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = self.settings
@@ -222,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         PipLog.debug("dropped transcript: \(t.text)")
                     } else {
                         PipLog.info("stt lang=\(t.language)\(t.overridden ? " (overridden\(t.reason.map { ": " + $0 } ?? ""))" : "") top=[\(top)] "
-                                    + "chars=\(t.text.count) ms=\(t.ms)")
+                                    + "chars=\(t.text.count) conf=\(t.confidence.map { String(format: "%.2f", $0) } ?? "-") ms=\(t.ms)")
                         PipLog.debug("transcript: \(t.text)")
                         phase = .heard(text: t.text, language: LanguageInfo.englishName(for: t.language))
                         heard = t
@@ -330,18 +333,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Development aid (`open build/Pip.app --args --replay clip.wav`): plays a saved recording
     /// through the whole pipeline 5 times (or `--runs N`), as if the keys were held for the clip's length,
     /// so latency can be measured without a person. Speaks the answers aloud.
+    /// `--replay a.wav[,b.wav…] [--runs N]`: plays the clips in order, N times, through the whole
+    /// pipeline (with session memory, so follow-up questions can be tested).
     private func runReplay(path: String) {
         Task { @MainActor [weak self] in
-            guard let clip = try? AudioFileIO.load(URL(fileURLWithPath: path)) else {
-                PipLog.error("replay: can't read \(path)"); return
+            let paths = path.split(separator: ",").map(String.init)
+            var clips: [(String, AudioClip)] = []
+            for p in paths {
+                guard let clip = try? AudioFileIO.load(URL(fileURLWithPath: p)) else {
+                    PipLog.error("replay: can't read \(p)"); return
+                }
+                clips.append(((p as NSString).lastPathComponent, clip))
             }
             while self?.recognizer == nil { try? await Task.sleep(for: .milliseconds(200)) }
             try? await Task.sleep(for: .seconds(8))   // let the launch warm-up finish
             let args = CommandLine.arguments
             let runs = args.firstIndex(of: "--runs").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 5
             for run in 1...runs {
+              for (name, clip) in clips {
                 guard let self else { return }
-                PipLog.info("replay run \(run) \((path as NSString).lastPathComponent)")
+                PipLog.info("replay run \(run) \(name)")
                 self.interruptAnswer()
                 self.startCaptureAndWake()
                 try? await Task.sleep(for: .seconds(clip.duration))
@@ -351,6 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 try? await Task.sleep(for: .seconds(2))
+              }
             }
             PipLog.info("replay done")
         }
@@ -369,6 +381,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let code = t.language
         lastAnswerPhase = nil
         firstAudioLogged = false
+        let past = history.messages()
+        let unclear = PromptBuilder.isUnclear(confidence: t.confidence)
 
         answerTask = Task { @MainActor [weak self] in
             var reply = ""
@@ -377,6 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var looped = false
             await prewarm?.value
             var shot = await capture?.value
+            if shot == nil, !Permissions.screenRecordingGranted(), ScreenRouter.obviouslyAboutScreen(t.text) {
+                // Without Screen Recording the model would say "I can't see your screen, describe it".
+                // Say how to turn it on instead. Only for questions that name the screen: the model
+                // router errs towards "yes", which here would block a plain answer (12/12 replay).
+                self?.screenPermissionMissing()
+                return
+            }
             if shot != nil {
                 let (needed, how, ms) = await ScreenRouterClient.needsScreen(client: client, model: model, question: t.text)
                 PipLog.info("route screen=\(needed ? "yes" : "no") by=\(how) \(ms)ms")
@@ -389,8 +410,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let r = self?.releasedAt {
                 PipLog.info("latency release→ready_to_ask=\(Self.ms(ContinuousClock.now - r))ms screen=\(shot != nil ? "yes" : "no")")
             }
-            let messages = PromptBuilder.messages(history: [], userText: t.text, languageName: language,
-                                                  imageBase64: shot?.base64, placement: .afterImage)
+            if unclear { PipLog.info("question heard unclearly; the model is told it may be misheard") }
+            let messages = PromptBuilder.messages(history: past, userText: t.text, languageName: language,
+                                                  imageBase64: shot?.base64, placement: .afterImage, unclear: unclear)
             // Spoken answers are short; the cap also bounds a reply that runs away.
             let request = ChatRequest(model: model, messages: messages,
                                       options: ChatOptions(num_predict: Self.answerTokenCap))
@@ -414,7 +436,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 guard let self, !Task.isCancelled else { return }
                 if let rest = splitter.finish(), !looped { self.speaker.enqueue(rest, languageCode: code) }
-                PipLog.info("answer done chars=\(reply.count)")
+                PipLog.info("answer done chars=\(reply.count) history_turns=\(past.count / 2)")
+                self.history.record(user: t.text, assistant: Self.visibleText(reply))
                 PipLog.debug("reply: \(reply)")
                 self.answerTask = nil
                 self.updateStatusLine(state: self.speaker.isSpeaking ? "speaking" : "idle")
@@ -429,6 +452,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.updateStatusLine(state: "idle")
                 self.overlay.show(.message(message), hideAfter: 8)
             }
+        }
+    }
+
+    /// A screen question while Screen Recording is off: says how to turn it on and opens that
+    /// settings page (once per launch, so it doesn't keep popping up).
+    private func screenPermissionMissing() {
+        answerTask = nil
+        updateStatusLine(state: "idle")
+        overlay.show(.message("I can't see your screen yet. Turn on Pip in System Settings → Privacy & Security → "
+                              + "Screen & System Audio Recording, then ask again."), hideAfter: 10)
+        PipLog.info("screen question without Screen Recording permission")
+        if !openedScreenSettings, let url = Permissions.screenRecordingSettingsURL {
+            openedScreenSettings = true
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -486,8 +523,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        // New Chat gets its action in M9 (session memory). Without an action AppKit shows it disabled.
-        menu.addItem(NSMenuItem(title: "New Chat", action: nil, keyEquivalent: ""))
+        let newChat = NSMenuItem(title: "New Chat", action: #selector(startNewChat), keyEquivalent: "")
+        newChat.target = self
+        menu.addItem(newChat)
         debugItem.target = self
         debugItem.state = settings.debugMode ? .on : .off
         menu.addItem(debugItem)
@@ -507,6 +545,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusLine(state: String) {
         let key = activeHotkey?.displayName ?? "no hotkey (registration failed)"
         statusLine.title = "Pip — \(state) · hold \(key)"
+    }
+
+    @objc private func startNewChat() {
+        interruptAnswer()
+        history.clear()
+        PipLog.info("new chat")
+        overlay.show(.message("New chat — earlier questions forgotten."), hideAfter: 2)
     }
 
     @objc private func toggleDebug() {

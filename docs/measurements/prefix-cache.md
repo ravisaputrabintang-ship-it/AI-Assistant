@@ -87,3 +87,19 @@ turns and the question quoted: 31/31 on the tuning set, 23/24 on unseen question
 Replays after this change ran with swap at 7.1 of 8 GB (thrashing): plain questions 8.2–13.4 s release → first
 audio, text-only warm-up 3.4–5 s (normally 0.4 s). Not used for tuning. Screen Recording had been reset by the
 rebuild (ad-hoc signing), so the screen path wasn't exercised in these runs.
+
+## Router gate and misheard hint (2026-12-12, evening)
+
+The user's "Can you write a docs?" and "Maybe like a poster design" got "I didn't catch it": the always-on
+"may be misheard" sentence in the system prompt made the 2b model refuse clear questions. Whisper's mean token
+probability on the user's clips does not separate misheard from clear well (clear 0.54–0.97, garbled 0.48–0.84),
+so the hint is now per turn and only below 0.5 (the garbled "satu tomu satu raba" was 0.48).
+
+The model router said "yes" to writing/design requests (docs, poster: 6 of 32 wrong, all yes). Gate: without a
+pointing or app word (this, here, ini, sini, この, button, tombol, ボタン…) the answer is "no" without asking the
+model. Tuning set 32/32 (20 decided by the gate). Unseen set 23/24; the miss, "Explain the chart on the left",
+went the cheap way (no screen).
+
+Replay of five of the user's clips in a row, with session memory: follow-up "Maybe like a poster design" answered
+in context; "write me a docs" answered; screen question without permission shows how to turn it on; garbled clip
+gets "please say it again".

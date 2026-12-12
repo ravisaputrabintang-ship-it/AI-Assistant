@@ -132,6 +132,62 @@ enum LLMChecks {
                                                   imageBase64: nil, placement: .system)
             expect(!noScreen[0].content.contains("screenshot"), "promptNoScreenDropsScreenSentences")
             expectEqual(noScreen.last?.images, nil, "promptNoScreen no images")
+
+            // The misheard hint is per turn, only when whisper was very unsure (12/12: an always-on
+            // hint made the 2b model answer "I didn't catch it" to clear questions).
+            expect(!noScreen[0].content.contains("misheard"), "promptNoAlwaysOnMisheardHint")
+            expect(!noScreen.last!.content.contains("unclearly"), "promptClearHasNoHint")
+            let unclear = PromptBuilder.messages(history: [], userText: "satu tomu satu raba", languageName: "Indonesian",
+                                                 imageBase64: nil, placement: .afterImage, unclear: true)
+            expect(unclear.last!.content.contains("unclearly"), "promptUnclearHint")
+            expect(unclear.last!.content.hasSuffix("(Reply in Indonesian.)"), "promptUnclearStillReplyHint")
+            expect(PromptBuilder.isUnclear(confidence: 0.48), "unclearLowConfidence")
+            expect(!PromptBuilder.isUnclear(confidence: 0.74), "unclearNormalConfidence")
+            expect(!PromptBuilder.isUnclear(confidence: nil), "unclearUnknownConfidence")
+
+            // History goes between the system prompt and the new question.
+            let hist = [ChatMessage(role: "user", content: "Can you make something?"),
+                        ChatMessage(role: "assistant", content: "Sure! What do you want to make?")]
+            let follow = PromptBuilder.messages(history: hist, userText: "Maybe a poster design", languageName: "English",
+                                                imageBase64: nil, placement: .afterImage)
+            expectEqual(follow.map(\.role), ["system", "user", "assistant", "user"], "promptHistoryOrder")
+        }
+
+        Harness.run("ScreenRouterGate") {
+            // Pointing or UI words: the model decides. Without them: no screen, no model call.
+            for q in ["Write a reply to this email", "Where is the save button?", "Apa yang harus saya klik di sini?",
+                      "Jelaskan grafik ini", "このボタンは何?", "Is this website safe?", "What app is open?",
+                      "What am I looking at?", "Translate this paragraph for me"] {
+                expect(ScreenRouter.mightBeAboutScreen(q), "gateKeeps \(q)")
+            }
+            for q in ["Can you please write me a docs?", "Maybe like a poster design", "Bisa bikin desain poster?",
+                      "ポスターのデザインを作って", "Berapa jarak bumi ke bulan?", "How tall is Mount Fuji?",
+                      "What is 12 times 7?", "Tolong tulis surat lamaran kerja", "今日は何曜日?", "Thistle is a plant"] {
+                expect(!ScreenRouter.mightBeAboutScreen(q), "gateSkips \(q)")
+            }
+        }
+
+        Harness.run("ChatHistory") {
+            let t0 = Date(timeIntervalSince1970: 1_000_000)
+            var h = ChatHistory()
+            expect(h.messages(at: t0).isEmpty, "historyStartsEmpty")
+            h.record(user: "Can you make something?", assistant: "Sure! What do you want to make?", at: t0)
+            expectEqual(h.messages(at: t0.addingTimeInterval(30)).map(\.content),
+                        ["Can you make something?", "Sure! What do you want to make?"], "historyKeepsTurn")
+            // Only the last few turns are kept.
+            for i in 1...10 { h.record(user: "q\(i)", assistant: "a\(i)", at: t0.addingTimeInterval(Double(i))) }
+            let kept = h.messages(at: t0.addingTimeInterval(20))
+            expectEqual(kept.count, ChatHistory.maxTurns * 2, "historyCapped")
+            expectEqual(kept.last?.content, "a10", "historyNewestLast")
+            // After a long pause it starts fresh.
+            expect(h.messages(at: t0.addingTimeInterval(10 + ChatHistory.idleReset + 1)).isEmpty, "historyIdleReset")
+            // Empty answers are not kept; New Chat clears.
+            var e = ChatHistory()
+            e.record(user: "hello", assistant: "  ", at: t0)
+            expect(e.messages(at: t0).isEmpty, "historySkipsEmptyAnswer")
+            e.record(user: "hello", assistant: "hi", at: t0)
+            e.clear()
+            expect(e.messages(at: t0).isEmpty, "historyClear")
         }
 
         Harness.run("ChatRequest") {
