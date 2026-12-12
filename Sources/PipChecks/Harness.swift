@@ -24,6 +24,19 @@ enum Harness {
     }
 }
 
+/// Runs an async body to completion from the sync top-level code. The Task runs on the
+/// cooperative pool while the main thread waits, so the body must not need the main actor.
+func runBlocking<T>(_ body: @escaping @Sendable () async throws -> T) throws -> T {
+    let semaphore = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var result: Result<T, Error>?
+    Task {
+        do { result = .success(try await body()) } catch { result = .failure(error) }
+        semaphore.signal()
+    }
+    semaphore.wait()
+    return try result!.get()
+}
+
 func expect(_ condition: Bool, _ name: String, file: StaticString = #fileID, line: UInt = #line) {
     Harness.total += 1
     if !condition {

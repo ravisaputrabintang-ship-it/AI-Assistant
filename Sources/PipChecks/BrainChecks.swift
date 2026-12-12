@@ -1,5 +1,6 @@
 import Foundation
 import PipCore
+import PipEngine
 
 enum BrainChecks {
     static func run() {
@@ -111,6 +112,53 @@ enum BrainChecks {
             expectEqual(split.append(Data(":1}\n".utf8)).count, 1, "sseJoinsSplitLine")
             var crlf = SSELineBuffer()
             expectEqual(crlf.append(Data("data: {\"b\":2}\r\n\r\n".utf8)).map { String(decoding: $0, as: UTF8.self) }, ["{\"b\":2}"], "sseCRLF")
+            var tail = SSELineBuffer()
+            expectEqual(tail.append(Data("data: {\"c\":3}".utf8)).count, 0, "sseUnterminatedWaits")
+            expectEqual(tail.flush().map { String(decoding: $0, as: UTF8.self) }, "{\"c\":3}", "sseFlushLastLine")
+            expectEqual(tail.flush(), nil, "sseFlushClears")
+        }
+
+        Harness.run("GeminiClient") {
+            let r = GeminiClient.makeRequest(model: "gemini-3.8-flash", key: "TESTKEY", body: Data("{}".utf8))
+            expectEqual(r.url?.host(), NetworkPolicy.geminiHost, "clientHost")
+            expect(r.url?.absoluteString.contains("TESTKEY") == false, "clientKeyNotInURL")
+            expectEqual(r.value(forHTTPHeaderField: "x-goog-api-key"), "TESTKEY", "clientKeyHeader")
+            expectEqual(r.httpMethod, "POST", "clientPost")
+            expect(r.url?.path().hasSuffix(":streamGenerateContent") == true, "clientStreamPath")
+            expectEqual(r.url?.query(), "alt=sse", "clientSSEQuery")
+            expectEqual(r.timeoutInterval, 60, "clientTimeout")
+            expect(r.url.map { NetworkPolicy.isAllowed($0, internetAllowed: true) } == true, "clientURLAllowedWhenOn")
+
+            // No network is touched by either check below: both fail before a request is built.
+            let off = GeminiClient(model: "m", key: { "K" }, internetAllowed: { false })
+            let offError: GeminiError? = try runBlocking {
+                do { for try await _ in off.stream(messages: [], thinking: nil) {} } catch let e as GeminiError { return e }
+                return nil
+            }
+            expectEqual(offError, .blocked, "clientBlockedWhenOff")
+
+            let noKey = GeminiClient(model: "m", key: { nil }, internetAllowed: { true })
+            let noKeyError: GeminiError? = try runBlocking {
+                do { for try await _ in noKey.stream(messages: [], thinking: nil) {} } catch let e as GeminiError { return e }
+                return nil
+            }
+            expectEqual(noKeyError, .noKey, "clientNoKey")
+        }
+
+        Harness.run("GeminiKeyStore") {
+            let store = GeminiKeyStore(service: "local.pip.PipChecks.test")
+            try? store.remove()
+            defer { try? store.remove() }
+            expect(!store.hasKey, "keyStoreEmpty")
+            try store.save("abc123")
+            expectEqual(store.load(), "abc123", "keyStoreRoundTrip")
+            expect(store.hasKey, "keyStoreHasKey")
+            try store.save("def456")
+            expectEqual(store.load(), "def456", "keyStoreReplaces")
+            try store.remove()
+            expect(store.load() == nil, "keyStoreRemoved")
+            try store.remove()
+            expect(!store.hasKey, "keyStoreRemoveTwiceOK")
         }
     }
 }

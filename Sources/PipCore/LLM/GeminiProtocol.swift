@@ -92,4 +92,16 @@ public struct SSELineBuffer: Sendable {
         }
         return payloads
     }
+
+    /// Call when the byte stream ends: returns the payload of a final `data:` line that had no line ending, then clears.
+    public mutating func flush() -> Data? {
+        var line = pending
+        pending = Data()
+        if line.last == 0x0D { line = line.dropLast() }
+        let prefix = Data("data:".utf8)
+        guard line.starts(with: prefix) else { return nil }
+        var payload = line.dropFirst(prefix.count)
+        if payload.first == 0x20 { payload = payload.dropFirst() }
+        return payload.isEmpty ? nil : Data(payload)
+    }
 }
