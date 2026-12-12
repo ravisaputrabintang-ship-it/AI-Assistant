@@ -1,0 +1,42 @@
+import CoreGraphics
+import PipCore
+
+enum OverlayChecks {
+    static func run() {
+        Harness.run("BubblePlacement") {
+            let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)   // AppKit coords, y up
+            let size = CGSize(width: 300, height: 80)
+
+            // Normal case: below-right of the cursor.
+            let o = BubblePlacement.origin(mouse: CGPoint(x: 500, y: 500), size: size, visibleFrame: screen)
+            expectEqual(o, CGPoint(x: 520, y: 400), "placementBelowRight")
+
+            // Near the right edge: flips to the left of the cursor.
+            let r = BubblePlacement.origin(mouse: CGPoint(x: 1400, y: 500), size: size, visibleFrame: screen)
+            expectEqual(r, CGPoint(x: 1080, y: 400), "placementFlipsLeft")
+
+            // Near the bottom edge: flips above the cursor.
+            let b = BubblePlacement.origin(mouse: CGPoint(x: 500, y: 50), size: size, visibleFrame: screen)
+            expectEqual(b, CGPoint(x: 520, y: 70), "placementFlipsUp")
+
+            // Second display to the left (negative x): stays inside it.
+            let left = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+            let l = BubblePlacement.origin(mouse: CGPoint(x: -10, y: 500), size: size, visibleFrame: left)
+            expectEqual(l, CGPoint(x: -330, y: 400), "placementSecondDisplay")
+
+            // Bubble bigger than the space: clamped inside the visible frame.
+            let tiny = CGRect(x: 0, y: 0, width: 200, height: 60)
+            let t = BubblePlacement.origin(mouse: CGPoint(x: 100, y: 30), size: size, visibleFrame: tiny)
+            expectEqual(t, CGPoint(x: 0, y: 0), "placementClamped")
+        }
+
+        Harness.run("MadeUpPhraseFilter") {
+            expect(MadeUpPhraseFilter.isLikelyMadeUp("Thank you.", rms: 0.0073), "filterQuietThankYou")
+            expect(MadeUpPhraseFilter.isLikelyMadeUp("  thanks for watching! ", rms: 0.006), "filterQuietThanksForWatching")
+            expect(MadeUpPhraseFilter.isLikelyMadeUp("ご視聴ありがとうございました", rms: 0.008), "filterQuietJapaneseOutro")
+            expect(!MadeUpPhraseFilter.isLikelyMadeUp("Thank you.", rms: 0.02), "filterKeepsLoudThankYou")
+            expect(!MadeUpPhraseFilter.isLikelyMadeUp("Thank you for the help with this", rms: 0.006), "filterKeepsLongerSentence")
+            expect(!MadeUpPhraseFilter.isLikelyMadeUp("What's on my screen now?", rms: 0.007), "filterKeepsRealQuestion")
+        }
+    }
+}

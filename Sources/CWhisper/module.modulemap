@@ -1,0 +1,8 @@
+// Absolute path because pkg-config isn't installed to supply -I/opt/homebrew/include
+// (see Package.swift). whisper.h's own "ggml.h" includes resolve next to it.
+module CWhisper [system] {
+    header "/opt/homebrew/include/whisper.h"
+    link "whisper"
+    link "ggml"
+    export *
+}

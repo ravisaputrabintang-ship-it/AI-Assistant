@@ -42,4 +42,13 @@ public enum AudioGate {
         if AudioMath.rms(clip.samples[...]) < minRMS { return .tooQuiet }
         return .accept
     }
+
+    /// What the app uses: a short hold is "too short"; a long enough hold whose speech
+    /// trims down to almost nothing is "too quiet" (nothing worth sending to whisper).
+    public static func verdict(raw: AudioClip, trimmed: AudioClip, minDuration: Double = 0.4,
+                               minRMS: Float = 0.005, minSpeech: Double = 0.25) -> Verdict {
+        let first = verdict(raw, minDuration: minDuration, minRMS: minRMS)
+        guard first == .accept else { return first }
+        return trimmed.duration < minSpeech ? .tooQuiet : .accept
+    }
 }

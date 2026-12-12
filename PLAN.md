@@ -353,3 +353,11 @@ App name "Pip"; the 1024 px screenshot default; the display under the cursor cou
 the "active display"; chat history kept in memory only (never on disk); JPEG for
 screenshots; a 30-minute model keep-alive; ⌃⌥Space as the backup hotkey; the
 preferred-language bias for Indonesian vs Malay.
+
+
+### Findings during M3 (2026-12-12)
+
+- **Language detection uses a short window, transcription the full one.** Detection on its own whisper state with `audio_ctx` 512 (~first 10 s): 2.1 s → 0.6 s, right on all 8 test clips. The same window for transcription made 12.7–12.8 s Indonesian/Japanese clips loop for 8–16 s, so transcription keeps the full 30 s window. Speech-to-text: ~4.3 s → ~2.8 s.
+- **Homebrew's ggml loads its CPU/Metal backends as plug-ins**: Pip calls `ggml_backend_load_all()` before loading whisper, as `whisper-cli` does.
+- **Homebrew's libwhisper is built for macOS 27**, so Pip now needs macOS 27 (fine on this Mac).
+- **Real-voice test (first try):** Indonesian ✅ (89%), English ✅ but close (en 51% vs id 45%), **Japanese ❌**: spoken Japanese was detected as Indonesian (96%) and written in romaji. To revisit before check 2.
