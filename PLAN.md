@@ -316,7 +316,7 @@ Clips made with `say` are only a cleaner stand-in for real speech in automated t
 | R7 | Permissions reset after rebuilds (ad-hoc signing) | Personal Team signing once Xcode is installed, or a self-signed cert |
 | R8 | macOS periodically asks again about Screen Recording | Can't be avoided; README explains it |
 | R9 | The model replies in the wrong language | Language name in the system prompt and again next to the question; tested per language |
-| R10 | ⌥Space taken by another app | ⌃⌥Space fallback (registration also tested OK) |
+| R10 | ⌥Space taken by another app | ⌃⌥Space fallback (registration also tested OK). **Confirmed 2026-12-12 on this Mac**: Google's Gemini.app also binds ⌥Space for its own floating chat, so pressing it triggers both apps. Switched this install to ⌃⌥Space via `defaults write local.pip.Pip hotkey controlOptionSpace`. |
 | R11 | Default voices sound robotic | README: download Enhanced or Premium voices (free) |
 | R12 | The speed trick doesn't work in Ollama | Only a bonus; the plan doesn't rely on it |
 | R13 | `swift test` needs Xcode's test frameworks (**confirmed 2026-12-12**: neither XCTest nor swift-testing works with the Command Line Tools) | Checks run as `swift run PipChecks` until Xcode is installed (M11) |

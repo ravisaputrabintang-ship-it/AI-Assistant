@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: HotkeyManager!
     private var activeHotkey: HotkeyChoice?
     private var pressedAt: ContinuousClock.Instant?
+    private let recorder = AudioRecorder()
+    private var isRecording = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = self.settings
@@ -29,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onRelease: { [weak self] in self?.hotkeyUp() }
         )
         registerHotkey()
+
+        if Permissions.microphone() == .granted {
+            AudioRecorder.warmUp()
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, let button = self.statusItem.button else { return }
@@ -64,17 +70,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func hotkeyDown() {
         pressedAt = .now
         setIcon(active: true)
-        updateStatusLine(state: "key down")
         PipLog.info("hotkey down")
+
+        switch Permissions.microphone() {
+        case .granted:
+            startRecording()
+        case .notAsked:
+            // The system prompt appears now; this press doesn't record.
+            updateStatusLine(state: "asking for microphone access")
+            PipLog.info("microphone: asking for access")
+            Permissions.requestMicrophone { granted in
+                PipLog.info("microphone: access \(granted ? "granted" : "denied")")
+                if granted { AudioRecorder.warmUp() }
+            }
+        case .denied:
+            updateStatusLine(state: "microphone access is off")
+            PipLog.error("microphone access denied: turn it on in System Settings → Privacy & Security → Microphone")
+        }
     }
 
     private func hotkeyUp() {
         let held = pressedAt.map { ContinuousClock.now - $0 } ?? .zero
         pressedAt = nil
         setIcon(active: false)
+        PipLog.info("hotkey up held=\(Self.ms(held))ms")
+        guard isRecording else { return }
+        isRecording = false
         updateStatusLine(state: "idle")
-        let ms = Int(held.components.seconds * 1000) + Int(held.components.attoseconds / 1_000_000_000_000_000)
-        PipLog.info("hotkey up held=\(ms)ms")
+
+        let clip = recorder.stop()
+        let verdict = AudioGate.verdict(clip)
+        let trimmed = AudioMath.trimSilence(clip)
+        PipLog.info(String(format: "clip %.2fs @%.0f Hz rms=%.4f trimmed=%.2fs verdict=%@",
+                           clip.duration, clip.sampleRate, AudioMath.rms(clip.samples[...]),
+                           trimmed.duration, verdict.rawValue))
+        if settings.debugMode {
+            let url = AppPaths.debugDir().appendingPathComponent("clip-\(Self.timestamp()).wav")
+            do {
+                try AudioFileIO.writeWAV(clip, to: url)
+                PipLog.debug("saved \(url.path)")
+            } catch {
+                PipLog.error("could not save debug clip: \(error)")
+            }
+        }
+    }
+
+    private func startRecording() {
+        let started = ContinuousClock.now
+        do {
+            try recorder.start()
+            isRecording = true
+            updateStatusLine(state: "listening")
+            PipLog.info("recording started in \(Self.ms(ContinuousClock.now - started))ms")
+        } catch {
+            updateStatusLine(state: "microphone error")
+            PipLog.error("recording failed to start: \(error)")
+        }
+    }
+
+    private static func ms(_ d: Duration) -> Int {
+        Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    private static func timestamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        return f.string(from: Date())
     }
 
     // MARK: Menu bar
