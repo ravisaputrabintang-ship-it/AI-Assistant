@@ -120,13 +120,13 @@ final class GeminiKeyWindowController: NSObject, NSTextFieldDelegate, NSWindowDe
         do {
             try store.save(key)
         } catch {
-            PipLogBridge.error("gemini key save failed")
+            PipLog.error("gemini key save failed")
             errorLabel.stringValue = "Couldn't save the key to the Keychain."
             errorLabel.isHidden = false
             return
         }
         field.stringValue = ""
-        PipLogBridge.info("gemini key saved")
+        PipLog.info("gemini key saved")
         window.close()
         onSaved()
     }
@@ -136,12 +136,12 @@ final class GeminiKeyWindowController: NSObject, NSTextFieldDelegate, NSWindowDe
         do {
             try store.remove()
         } catch {
-            PipLogBridge.error("gemini key remove failed")
+            PipLog.error("gemini key remove failed")
             errorLabel.stringValue = "Couldn't remove the key from the Keychain."
             errorLabel.isHidden = false
             return
         }
-        PipLogBridge.info("gemini key removed")
+        PipLog.info("gemini key removed")
         refreshButtons()
         onRemoved()
     }

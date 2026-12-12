@@ -6,7 +6,6 @@ import PipEngine
 /// Lets files that don't import PipEngine log errors.
 enum PipLogBridge {
     static func error(_ message: String) { PipLog.error(message) }
-    static func info(_ message: String) { PipLog.info(message) }
 }
 
 @MainActor
