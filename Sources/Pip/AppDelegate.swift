@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var answerTask: Task<Void, Never>?
     private var releasedAt: ContinuousClock.Instant?
     private var isTranscribing = false
+    private var firstAudioLogged = false
     private var captureTask: Task<Screenshot?, Never>?
     private var prewarmTask: Task<Void, Never>?
     private var askedForScreen = false
@@ -50,7 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loadRecognizer()
         warmModel()
         speaker.onFirstAudio = { [weak self] in
-            guard let self, let t = self.releasedAt else { return }
+            // Once per answer: the speech queue can run dry between sentences and start again.
+            guard let self, let t = self.releasedAt, !self.firstAudioLogged else { return }
+            self.firstAudioLogged = true
             PipLog.info("latency release→first_audio=\(Self.ms(ContinuousClock.now - t))ms")
         }
         speaker.onFinished = { [weak self] in
@@ -275,9 +278,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Called at key press, while the user talks:
     /// - wakes whisper (macOS swaps both models out when Pip sits idle on this 8 GB Mac; without this,
     ///   speech-to-text took 8.8 s instead of 2.8 s and the first word 7.1 s instead of 0.7 s);
-    /// - captures the display under the cursor and sends it to the model with the real system prompt,
-    ///   so Ollama has the image evaluated and cached before the question arrives (M5: first token
-    ///   ~0.2 s instead of ~6 s). Without Screen Recording access it warms the text-only prompt.
+    /// - captures the display under the cursor (kept in memory; sent only if the question needs it);
+    /// - warms the model with the text-only system prompt (the common case).
+    /// The image is not sent ahead: on this Mac it costs 8–13 s of model time that can't be cancelled,
+    /// so a speculative send would delay every plain question too (measured 2026-12-12).
     private func startCaptureAndWake() {
         if let recognizer {
             sttQueue.async { PipLog.info("whisper wake \(recognizer.wake())ms") }
@@ -293,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             prewarmTask = Task { await Self.prewarm(client: client, model: model, image: nil) }
             return
         }
+        prewarmTask = Task { await Self.prewarm(client: client, model: model, image: nil) }
         let debugDir: URL? = settings.debugMode ? AppPaths.debugDir() : nil
         let bundleID = Bundle.main.bundleIdentifier ?? "local.pip.Pip"
         let capture = Task<Screenshot?, Never> {
@@ -306,7 +311,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         captureTask = capture
-        prewarmTask = Task { await Self.prewarm(client: client, model: model, image: await capture.value?.base64) }
     }
 
     /// One-token request with the same system prompt (and image) the question will use.
@@ -324,7 +328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Development aid (`open build/Pip.app --args --replay clip.wav`): plays a saved recording
-    /// through the whole pipeline 5 times, as if the keys were held for the clip's length,
+    /// through the whole pipeline 5 times (or `--runs N`), as if the keys were held for the clip's length,
     /// so latency can be measured without a person. Speaks the answers aloud.
     private func runReplay(path: String) {
         Task { @MainActor [weak self] in
@@ -333,7 +337,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             while self?.recognizer == nil { try? await Task.sleep(for: .milliseconds(200)) }
             try? await Task.sleep(for: .seconds(8))   // let the launch warm-up finish
-            for run in 1...5 {
+            let args = CommandLine.arguments
+            let runs = args.firstIndex(of: "--runs").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 5
+            for run in 1...runs {
                 guard let self else { return }
                 PipLog.info("replay run \(run) \((path as NSString).lastPathComponent)")
                 self.interruptAnswer()
@@ -351,7 +357,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Streams the model's reply into the bubble and speaks it sentence by sentence.
-    /// Sends the screenshot taken at key press; the language goes after the question (.afterImage, M5).
+    /// Sends the screenshot taken at key press only if the question needs it (ScreenRouter, the
+    /// user's choice); the language goes after the question (.afterImage, M5).
     private func answer(_ t: Transcript) {
         let language = LanguageInfo.englishName(for: t.language)
         updateStatusLine(state: "thinking")
@@ -361,13 +368,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let client = ollama
         let code = t.language
         lastAnswerPhase = nil
+        firstAudioLogged = false
 
         answerTask = Task { @MainActor [weak self] in
             var reply = ""
             var splitter = SentenceSplitter()
             var gotToken = false
-            let shot = await capture?.value
-            await prewarm?.value   // the image is evaluated by now, so the question reuses Ollama's cache
+            await prewarm?.value
+            var shot = await capture?.value
+            if shot != nil {
+                let (needed, how, ms) = await ScreenRouterClient.needsScreen(client: client, model: model, question: t.text)
+                PipLog.info("route screen=\(needed ? "yes" : "no") by=\(how) \(ms)ms")
+                if needed {
+                    self?.overlay.show(.looking(language: language))
+                } else {
+                    shot = nil
+                }
+            }
             if let r = self?.releasedAt {
                 PipLog.info("latency release→ready_to_ask=\(Self.ms(ContinuousClock.now - r))ms screen=\(shot != nil ? "yes" : "no")")
             }

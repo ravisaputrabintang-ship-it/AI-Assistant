@@ -76,6 +76,27 @@ enum LLMChecks {
     }
 
     static func run() {
+        Harness.run("ScreenRouter") {
+            expectEqual(ScreenRouter.parse("yes"), true, "routeParse yes")
+            expectEqual(ScreenRouter.parse(" Yes."), true, "routeParse Yes.")
+            expectEqual(ScreenRouter.parse("NO"), false, "routeParse NO")
+            expectEqual(ScreenRouter.parse("No, it doesn't."), false, "routeParse No, ...")
+            expectEqual(ScreenRouter.parse("maybe"), nil, "routeParse unclear")
+            expectEqual(ScreenRouter.parse(""), nil, "routeParse empty")
+
+            expect(ScreenRouter.obviouslyAboutScreen("What is on my screen right now?"), "routeKeyword en")
+            expect(ScreenRouter.obviouslyAboutScreen("Apa yang ada di layar saya?"), "routeKeyword id")
+            expect(ScreenRouter.obviouslyAboutScreen("今、私の画面には何が表示されていますか?"), "routeKeyword ja")
+            expect(!ScreenRouter.obviouslyAboutScreen("1 tambah 1 berapa?"), "routeKeyword none")
+            expect(!ScreenRouter.obviouslyAboutScreen("Explain how screenplays are written"), "routeKeyword wholeWord")
+
+            let m = ScreenRouter.messages(question: "Apa ibu kota Jepang?")
+            expectEqual(m.first?.role, "system", "routeMessages system first")
+            expectEqual(m.last?.role, "user", "routeMessages question last")
+            expect(m.last?.content.contains("\"Apa ibu kota Jepang?\"") == true, "routeMessages question quoted")
+            expect(m.allSatisfy { $0.images == nil }, "routeMessages noImage")
+        }
+
         Harness.run("LocalOnly") {
             for ok in ["http://127.0.0.1:11434/api/chat", "http://localhost:11434", "http://[::1]:11434"] {
                 expect(LocalOnly.isAllowed(URL(string: ok)!), "localOnly allows \(ok)")

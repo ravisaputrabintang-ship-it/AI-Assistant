@@ -75,3 +75,15 @@ In-app timings (9% memory free): capture 2.0–4.3 s; model prewarm with the new
 "1 tambah 1 berapa?" with screen = 12.2 s release → first audio (text-only run just before: 4.7 s).
 Cancelling the image request does not stop Ollama: a text question sent after cancelling waited 8.3 s
 (1.3 s alone), and the "cancelled" image was then served from cache in 0.26 s.
+
+## Screen only when needed (user's choice, 2026-12-12)
+
+ScreenRouter: a screen word (screen/layar/画面…) sends the screenshot at once; otherwise a one-word yes/no
+question to the model, text only, ~0.15 s. First prompt (examples inside the instructions): the 2b model said
+yes to all 31 test questions or answered them ("Tokyo", "84"), 14 wrong. With the examples as earlier chat
+turns and the question quoted: 31/31 on the tuning set, 23/24 on unseen questions (en/id/ja). The one miss
+(富士山の高さは?) went the safe way (screen sent when not needed). Unclear replies count as yes.
+
+Replays after this change ran with swap at 7.1 of 8 GB (thrashing): plain questions 8.2–13.4 s release → first
+audio, text-only warm-up 3.4–5 s (normally 0.4 s). Not used for tuning. Screen Recording had been reset by the
+rebuild (ad-hoc signing), so the screen path wasn't exercised in these runs.

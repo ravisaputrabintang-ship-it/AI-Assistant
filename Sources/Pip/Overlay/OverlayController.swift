@@ -8,6 +8,7 @@ enum BubblePhase: Equatable {
     case transcribing
     case heard(text: String, language: String)
     case thinking(language: String)
+    case looking(language: String)
     case answer(text: String, language: String)
     case message(String)
 }
@@ -38,7 +39,7 @@ struct BubbleView: View {
         case .listening: Image(systemName: "waveform").foregroundStyle(.red)
         case .transcribing: ProgressView().controlSize(.small)
         case .heard: Image(systemName: "text.bubble").foregroundStyle(.blue)
-        case .thinking: ProgressView().controlSize(.small)
+        case .thinking, .looking: ProgressView().controlSize(.small)
         case .answer: Image(systemName: "sparkles").foregroundStyle(.purple)
         case .message: Image(systemName: "info.circle").foregroundStyle(.secondary)
         }
@@ -62,6 +63,8 @@ struct BubbleView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Thinking… · \(language)").font(.system(size: 13, weight: .semibold))
             }
+        case .looking(let language):
+            Text("Looking at your screen… · \(language)").font(.system(size: 13, weight: .semibold))
         case .answer(let text, let language):
             VStack(alignment: .leading, spacing: 3) {
                 Text("Pip · \(language)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)

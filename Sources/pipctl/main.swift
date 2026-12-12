@@ -8,6 +8,7 @@ func usage() -> Never {
     usage:
       pipctl stt [--langs en,id,ja] <audio file>...   transcribe + detect language
       pipctl ask [--model m] [--image file] [--lang Name] [--ctx N] [--prewarm] [--placement system|afterImage] "<question>"
+      pipctl route "<question>" ...                   does it need the screen? (yes/no)
       pipctl voices [--langs en,id,ja]                 chosen voice per language
       pipctl say --lang <code> [--stream] "<text>"     speak (--stream: 20 chars / 50 ms)
       pipctl stt-profile [--model PATH] [--audio-ctx N] [--runs N] <audio file>...
@@ -225,6 +226,17 @@ let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else { usage() }
 if command == "voices" { voices(Array(args.dropFirst())); exit(0) }
 if command == "say" { say(Array(args.dropFirst())); exit(0) }
+if command == "route" {
+    // pipctl route "<question>" ... : prints yes/no for each, and how it was decided.
+    let client = OllamaClient()
+    guard await client.isRunning() else { print(OllamaError.notRunning.userMessage); exit(3) }
+    let model = PipSettings().model
+    for q in args.dropFirst() {
+        let (yes, how, ms) = await ScreenRouterClient.needsScreen(client: client, model: model, question: q)
+        print("\(yes ? "yes" : "no ")  \(ms)ms  \(how)  \(q)")
+    }
+    exit(0)
+}
 if command == "ask" {
     do {
         try await ask(Array(args.dropFirst()))
