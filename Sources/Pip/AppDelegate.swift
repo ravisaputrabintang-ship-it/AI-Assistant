@@ -560,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastAnswerPhase = phase
         overlay.show(phase)
         for sentence in streamed.splitter.consume(piece) {
-            speaker.enqueue(sentence, languageCode: streamed.languageCode)
+            speak(sentence, languageCode: streamed.languageCode)
         }
         return true
     }
@@ -568,7 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Ends an answer that streamed in, from either brain: speaks the last piece, remembers the turn, goes idle.
     private func finishAnswer(_ streamed: StreamedAnswer) {
         if let rest = streamed.splitter.finish(), !streamed.looped {
-            speaker.enqueue(rest, languageCode: streamed.languageCode)
+            speak(rest, languageCode: streamed.languageCode)
         }
         PipLog.info("answer done chars=\(streamed.reply.count) history_turns=\(streamed.historyTurns)")
         history.record(user: streamed.heard, assistant: Self.visibleText(streamed.reply))
@@ -605,6 +605,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The reply as shown in the bubble: without the POINT line (that's for the pointer).
+    /// Speaks one piece of an answer without its markdown marks (the voice would read "**" out).
+    private func speak(_ piece: String, languageCode: String) {
+        let clean = AnswerText.spoken(piece)
+        if !clean.isEmpty { speaker.enqueue(clean, languageCode: languageCode) }
+    }
+
     static func visibleText(_ reply: String) -> String {
         reply.split(separator: "\n", omittingEmptySubsequences: false)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("POINT") }

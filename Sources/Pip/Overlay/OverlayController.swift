@@ -17,6 +17,8 @@ enum BubblePhase: Equatable {
 final class BubbleModel: ObservableObject {
     @Published var phase: BubblePhase = .listening
     @Published var level: Float = 0
+    /// Lines of answer text that fit on the cursor's screen (set before each layout).
+    @Published var maxAnswerLines = BubblePlacement.minAnswerLines
 }
 
 struct BubbleView: View {
@@ -79,7 +81,8 @@ struct BubbleView: View {
                 Text("Pip · \(language) · \(brain)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 // What Pip heard, so a misheard question is easy to spot.
                 Text("You: “\(heard)”").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-                Text(text).font(.system(size: 14)).lineLimit(10).fixedSize(horizontal: false, vertical: true)
+                Text(AnswerText.display(text)).font(.system(size: 14)).lineLimit(model.maxAnswerLines)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         case .message(let text):
             Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
@@ -150,6 +153,8 @@ final class OverlayController {
         if model.phase != phase { model.phase = phase }
         if phase != .listening { model.level = 0 }
         updateLevelTimer()
+        let lines = Self.answerLinesForCursorScreen()
+        if model.maxAnswerLines != lines { model.maxAnswerLines = lines }
         host.layoutSubtreeIfNeeded()
         place(size: host.fittingSize)
         if !panel.isVisible {
@@ -161,6 +166,14 @@ final class OverlayController {
             hideWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + hideAfter, execute: work)
         }
+    }
+
+    /// How many 14-point lines fit on the screen the cursor is on.
+    private static func answerLinesForCursorScreen() -> Int {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: 14))
+        return BubblePlacement.maxAnswerLines(visibleHeight: screen?.visibleFrame.height ?? 0, lineHeight: lineHeight)
     }
 
     func hide() {

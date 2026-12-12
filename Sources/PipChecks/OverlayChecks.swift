@@ -30,6 +30,16 @@ enum OverlayChecks {
             expectEqual(t, CGPoint(x: 0, y: 0), "placementClamped")
         }
 
+        Harness.run("AnswerLines") {
+            // A 900-point screen (visible 870) fits far more than the old fixed 10 lines of 17-point text.
+            expectEqual(BubblePlacement.maxAnswerLines(visibleHeight: 870, lineHeight: 17), 44, "answerLinesFillScreen")
+            // A five-step answer (about 14 wrapped lines) fits on the smallest Mac screen.
+            expect(BubblePlacement.maxAnswerLines(visibleHeight: 740, lineHeight: 17) >= 14, "answerLinesSmallScreen")
+            // Never fewer than the old 10, even on a tiny or odd screen.
+            expectEqual(BubblePlacement.maxAnswerLines(visibleHeight: 100, lineHeight: 17), 10, "answerLinesFloor")
+            expectEqual(BubblePlacement.maxAnswerLines(visibleHeight: 870, lineHeight: 0), 10, "answerLinesZeroLineHeight")
+        }
+
         Harness.run("BubblePlacementSides") {
             let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
             let size = CGSize(width: 300, height: 80)

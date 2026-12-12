@@ -31,4 +31,17 @@ public enum BubblePlacement {
         y = max(f.minY, min(y, f.maxY - size.height))
         return (CGPoint(x: x, y: y), side)
     }
+
+    /// Room in the bubble kept for the header lines, padding and a margin from the screen edges.
+    public static let answerReserve: CGFloat = 120
+    /// The old fixed limit; answers always get at least this many lines.
+    public static let minAnswerLines = 10
+
+    /// How many lines of answer text fit on a screen whose visible part is `visibleHeight` points tall.
+    /// (A fixed 10 lines cut off the last step of a five-step answer.)
+    public static func maxAnswerLines(visibleHeight: CGFloat, lineHeight: CGFloat) -> Int {
+        guard lineHeight > 0 else { return minAnswerLines }
+        let fit = Int(((visibleHeight - answerReserve) / lineHeight).rounded(.down))
+        return max(minAnswerLines, fit)
+    }
 }

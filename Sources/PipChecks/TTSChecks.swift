@@ -49,6 +49,22 @@ enum TTSChecks {
             expectEqual(point.1, nil, "splitSkipsPointLine rest")
         }
 
+        Harness.run("AnswerText") {
+            // Speech never reads markdown marks out loud.
+            expectEqual(AnswerText.spoken("1. Buka aplikasi CapCut, terus klik **Proyek Baru**."),
+                        "1. Buka aplikasi CapCut, terus klik Proyek Baru.", "spokenDropsBold")
+            expectEqual(AnswerText.spoken("*Crossed* is a horror comic."), "Crossed is a horror comic.", "spokenDropsItalic")
+            expectEqual(AnswerText.spoken("## Steps"), "Steps", "spokenDropsHeading")
+            expectEqual(AnswerText.spoken("- Open `File` menu"), "Open File menu", "spokenDropsBulletAndCode")
+            expectEqual(AnswerText.spoken("3.5 is more than 2, right?"), "3.5 is more than 2, right?", "spokenKeepsPlainText")
+            // The bubble shows bold as bold, without the stars, and keeps line breaks and numbering.
+            let shown = String(AnswerText.display("Siap!\n\n1. Klik **Proyek Baru**.\n2. Klik **Ekspor**.").characters)
+            expectEqual(shown, "Siap!\n\n1. Klik Proyek Baru.\n2. Klik Ekspor.", "displayRendersBold")
+            expectEqual(String(AnswerText.display("### Langkah").characters), "Langkah", "displayDropsHeading")
+            // Half-streamed bold is shown as-is until it closes, never lost.
+            expect(String(AnswerText.display("Klik **Pro").characters).contains("Pro"), "displayKeepsUnclosed")
+        }
+
         Harness.run("SpeechStyle") {
             // A little faster than the macOS default (0.5), not more: 0.53 already shortens speech by 15%.
             expect(SpeechStyle.rate > 0.5 && SpeechStyle.rate < 0.53, "speechRateLittleFaster")
