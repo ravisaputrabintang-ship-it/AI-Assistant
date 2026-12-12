@@ -28,7 +28,7 @@ public final class PipSettings {
 
     public static let defaultModel = "qwen3-vl:2b-instruct"
     public static let defaultLanguages = ["en", "id", "ja"]
-    public static let defaultGeminiModel = "gemini-3.8-flash"
+    public static let defaultGeminiModel = "gemini-3.5-flash-lite"
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

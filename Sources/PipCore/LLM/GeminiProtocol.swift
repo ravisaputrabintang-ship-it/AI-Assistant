@@ -15,6 +15,10 @@ public struct ThinkingSetting: Sendable {
 public enum GeminiProtocol {
     public static let outputCap = 1024
 
+    /// No thinking field is sent, so the model default applies (minimal on flash-lite). Sending "minimal" would
+    /// error on gemini-3.8-flash if the model setting is changed. Measured 12/12.
+    public static let defaultThinking: ThinkingSetting? = nil
+
     /// Builds the JSON request body from Pip's chat messages.
     public static func body(messages: [ChatMessage], thinking: ThinkingSetting?) throws -> Data {
         var root: [String: Any] = [:]

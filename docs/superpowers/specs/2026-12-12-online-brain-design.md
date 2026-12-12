@@ -103,16 +103,15 @@ saying things twice).
   question with "(Reply in X.)". Screenshot (the same 1024-px JPEG, in memory) attached only when the
   screen router says so. No temperature sent (Google says Gemini 3.6+ ignores it).
 - Thinking (builder's question, my call): Flash models think by default, which delays the first text and
-  may count against the output cap. Pip asks for the lowest thinking level the model allows, so speech
-  starts quickly. The output cap for Gemini is set separately from the local one (start: 1024 tokens) so
+  may count against the output cap. Decided after the self-test (12/12): Pip sends no thinking field, so the
+  model default applies (minimal on flash-lite) and speech starts quickly. The output cap for Gemini is set separately from the local one (start: 1024 tokens) so
   thinking can't use up the answer. The tiny test measures first-text time and answer quality with
   thinking at minimum and at default on 3 app how-to questions; if minimum is clearly worse, the plan
   raises the level and the first-text timeout together. The thinking field name is among the things the
   tiny test confirms from the docs before use.
 - Streaming, so speech starts at the first sentence, as today.
-- Model: a stable Flash model with free input/output on the pricing page and image input. Candidate
-  `gemini-3.8-flash`; the tiny test confirms it accepts an image on the free tier, else try
-  `gemini-3.6-flash`. Stored as a setting (`geminiModel`) with that default.
+- Model: default `gemini-3.5-flash-lite` (free tier, image input confirmed). Measured 12/12: first text
+  0.3-0.7 s vs 28-43 s (and timeouts) for `gemini-3.8-flash`. Stored as a setting (`geminiModel`) with that default.
 - Screen router (yes/no "needs the screen?") stays local and runs before the request, as today.
 
 ### Network rule

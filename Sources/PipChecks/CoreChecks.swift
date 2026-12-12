@@ -35,7 +35,7 @@ enum CoreChecks {
             let fresh = UserDefaults(suiteName: suite)!
             defer { fresh.removePersistentDomain(forName: suite) }
             expectEqual(PipSettings(defaults: fresh).allowInternet, false, "internetOffByDefault")
-            expectEqual(PipSettings(defaults: fresh).geminiModel, "gemini-3.8-flash", "geminiModelDefault")
+            expectEqual(PipSettings(defaults: fresh).geminiModel, "gemini-3.5-flash-lite", "geminiModelDefault")
         }
     }
 }
