@@ -1,0 +1,118 @@
+import AppKit
+import Carbon.HIToolbox
+import PipCore
+import PipEngine
+
+/// Lets files that don't import PipEngine log errors.
+enum PipLogBridge {
+    static func error(_ message: String) { PipLog.error(message) }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let settings = PipSettings()
+    private var statusItem: NSStatusItem!
+    private let statusLine = NSMenuItem(title: "Pip — starting", action: nil, keyEquivalent: "")
+    private let debugItem = NSMenuItem(title: "Debug Mode", action: #selector(toggleDebug), keyEquivalent: "")
+    private var hotkey: HotkeyManager!
+    private var activeHotkey: HotkeyChoice?
+    private var pressedAt: ContinuousClock.Instant?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let settings = self.settings
+        PipLog.debugEnabled = { settings.debugMode }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        PipLog.info("Pip \(version) started pid=\(getpid()) debug=\(settings.debugMode)")
+
+        setUpStatusItem()
+        hotkey = HotkeyManager(
+            onPress: { [weak self] in self?.hotkeyDown() },
+            onRelease: { [weak self] in self?.hotkeyUp() }
+        )
+        registerHotkey()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let button = self.statusItem.button else { return }
+            let frame = button.window?.frame ?? .zero
+            PipLog.info("status item visible=\(self.statusItem.isVisible) image=\(button.image != nil) "
+                        + "frame=(\(Int(frame.minX)),\(Int(frame.minY)),\(Int(frame.width))x\(Int(frame.height)))")
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotkey?.unregister()
+        PipLog.info("Pip quitting")
+        PipLog.flush()
+    }
+
+    // MARK: Hotkey
+
+    private func registerHotkey() {
+        let preferred = settings.hotkey
+        let status = hotkey.register(preferred)
+        PipLog.info("hotkey registered \(preferred.rawValue) status=\(status)")
+        if status == noErr {
+            activeHotkey = preferred
+        } else {
+            let fallback = HotkeyChoice.allCases.first { $0 != preferred }!
+            let fallbackStatus = hotkey.register(fallback)
+            PipLog.info("hotkey fallback \(fallback.rawValue) status=\(fallbackStatus)")
+            activeHotkey = fallbackStatus == noErr ? fallback : nil
+        }
+        updateStatusLine(state: "idle")
+    }
+
+    private func hotkeyDown() {
+        pressedAt = .now
+        setIcon(active: true)
+        updateStatusLine(state: "key down")
+        PipLog.info("hotkey down")
+    }
+
+    private func hotkeyUp() {
+        let held = pressedAt.map { ContinuousClock.now - $0 } ?? .zero
+        pressedAt = nil
+        setIcon(active: false)
+        updateStatusLine(state: "idle")
+        let ms = Int(held.components.seconds * 1000) + Int(held.components.attoseconds / 1_000_000_000_000_000)
+        PipLog.info("hotkey up held=\(ms)ms")
+    }
+
+    // MARK: Menu bar
+
+    private func setUpStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        setIcon(active: false)
+
+        let menu = NSMenu()
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
+        // New Chat gets its action in M9 (session memory). Without an action AppKit shows it disabled.
+        menu.addItem(NSMenuItem(title: "New Chat", action: nil, keyEquivalent: ""))
+        debugItem.target = self
+        debugItem.state = settings.debugMode ? .on : .off
+        menu.addItem(debugItem)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit Pip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+        statusItem.menu = menu
+    }
+
+    private func setIcon(active: Bool) {
+        let name = active ? "waveform.circle.fill" : "waveform"
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: "Pip")
+        image?.isTemplate = true
+        statusItem.button?.image = image
+    }
+
+    private func updateStatusLine(state: String) {
+        let key = activeHotkey?.displayName ?? "no hotkey (registration failed)"
+        statusLine.title = "Pip — \(state) · hold \(key)"
+    }
+
+    @objc private func toggleDebug() {
+        settings.debugMode.toggle()
+        debugItem.state = settings.debugMode ? .on : .off
+        PipLog.info("debug mode \(settings.debugMode ? "on" : "off")")
+    }
+}

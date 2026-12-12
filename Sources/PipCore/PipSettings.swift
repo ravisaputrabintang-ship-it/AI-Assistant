@@ -1,0 +1,56 @@
+import Foundation
+
+/// The push-to-talk key combination.
+public enum HotkeyChoice: String, CaseIterable, Sendable {
+    case optionSpace          // ⌥Space (default)
+    case controlOptionSpace   // ⌃⌥Space (fallback)
+
+    public var displayName: String {
+        switch self {
+        case .optionSpace: return "⌥Space"
+        case .controlOptionSpace: return "⌃⌥Space"
+        }
+    }
+}
+
+/// User settings, stored in UserDefaults.
+public final class PipSettings {
+    private let defaults: UserDefaults
+
+    private enum Key {
+        static let debugMode = "debugMode"
+        static let model = "model"
+        static let preferredLanguages = "preferredLanguages"
+        static let hotkey = "hotkey"
+    }
+
+    public static let defaultModel = "qwen3-vl:4b-instruct"
+    public static let defaultLanguages = ["en", "id"]
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// When on, transcripts and replies are logged, and clips and screenshots are saved to `AppPaths.debugDir`.
+    public var debugMode: Bool {
+        get { defaults.bool(forKey: Key.debugMode) }
+        set { defaults.set(newValue, forKey: Key.debugMode) }
+    }
+
+    /// The Ollama model tag.
+    public var model: String {
+        get { defaults.string(forKey: Key.model) ?? Self.defaultModel }
+        set { defaults.set(newValue, forKey: Key.model) }
+    }
+
+    /// Whisper language codes the user speaks, used to settle close language guesses.
+    public var preferredLanguages: [String] {
+        get { defaults.stringArray(forKey: Key.preferredLanguages) ?? Self.defaultLanguages }
+        set { defaults.set(newValue, forKey: Key.preferredLanguages) }
+    }
+
+    public var hotkey: HotkeyChoice {
+        get { defaults.string(forKey: Key.hotkey).flatMap(HotkeyChoice.init(rawValue:)) ?? .optionSpace }
+        set { defaults.set(newValue.rawValue, forKey: Key.hotkey) }
+    }
+}
