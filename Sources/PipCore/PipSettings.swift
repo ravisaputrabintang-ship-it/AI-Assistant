@@ -24,7 +24,7 @@ public final class PipSettings {
         static let hotkey = "hotkey"
     }
 
-    public static let defaultModel = "qwen3-vl:4b-instruct"
+    public static let defaultModel = "qwen3-vl:2b-instruct"
     public static let defaultLanguages = ["en", "id", "ja"]
 
     public init(defaults: UserDefaults = .standard) {

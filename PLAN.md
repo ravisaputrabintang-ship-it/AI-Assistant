@@ -361,3 +361,10 @@ preferred-language bias for Indonesian vs Malay.
 - **Homebrew's ggml loads its CPU/Metal backends as plug-ins**: Pip calls `ggml_backend_load_all()` before loading whisper, as `whisper-cli` does.
 - **Homebrew's libwhisper is built for macOS 27**, so Pip now needs macOS 27 (fine on this Mac).
 - **Real-voice test (first try):** Indonesian ✅ (89%), English ✅ but close (en 51% vs id 45%), **Japanese ❌, not a Pip fault**: the user doesn't speak Japanese and read the romaji guide aloud; whisper heard Indonesian phonetics (id 96%) and wrote romaji. For check 2, Japanese is tested by playing the Kyoko voice through the speakers into the real microphone while the hotkey is held.
+
+
+### Decision: default model is qwen3-vl:2b-instruct (2026-12-12)
+
+The user chose the 2b model after the M5 measurements (docs/measurements/prefix-cache.md): on this 8 GB M1 the
+4b model runs 30% on the CPU and needs 13–22 s to read a new screenshot; 2b runs fully on the GPU (~6 s, and it
+can overlap with speaking via prewarm). 4b stays available as a setting for slower, more careful answers.
