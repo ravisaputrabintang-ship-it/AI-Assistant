@@ -45,6 +45,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
         PipLog.info("Pip \(version) started pid=\(getpid()) debug=\(settings.debugMode)")
 
+        if CommandLine.arguments.contains("--gemini-selftest") {
+            // Manual tool: no status item, hotkey, overlay, warm-up or microphone. Runs, logs, quits.
+            let keyStore = self.keyStore
+            Task { @MainActor in
+                await GeminiSelfTest.run(settings: settings, keyStore: keyStore)
+                PipLog.flush()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         setUpStatusItem()
         hotkey = HotkeyManager(
             onPress: { [weak self] in self?.hotkeyDown() },
