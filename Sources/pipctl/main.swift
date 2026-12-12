@@ -7,6 +7,7 @@ func usage() -> Never {
     print("""
     usage:
       pipctl stt [--langs en,id,ja] <audio file>...   transcribe + detect language
+      pipctl ask [--model m] [--image file] [--lang Name] [--ctx N] [--prewarm] [--placement system|afterImage] "<question>"
       pipctl stt-profile [--model PATH] [--audio-ctx N] [--runs N] <audio file>...
                                                       time detection and transcription separately
     """)
@@ -90,8 +91,80 @@ func sttProfile(_ args: [String]) throws {
     }
 }
 
+/// Streams one answer from the local model and prints where the time went.
+func ask(_ args: [String]) async throws {
+    var model = PipSettings.defaultModel
+    var imagePath: String?
+    var prewarm = false
+    var placement = LanguagePlacement.system
+    var language = "English"
+    var numCtx = 8192
+    var question: [String] = []
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--model" where i + 1 < args.count: model = args[i + 1]; i += 2
+        case "--image" where i + 1 < args.count: imagePath = args[i + 1]; i += 2
+        case "--lang" where i + 1 < args.count: language = args[i + 1]; i += 2
+        case "--placement" where i + 1 < args.count:
+            placement = args[i + 1] == "afterImage" ? .afterImage : .system; i += 2
+        case "--ctx" where i + 1 < args.count: numCtx = Int(args[i + 1]) ?? 8192; i += 2
+        case "--prewarm": prewarm = true; i += 1
+        default: question.append(args[i]); i += 1
+        }
+    }
+    guard !question.isEmpty else { usage() }
+    let image = try imagePath.map { try Data(contentsOf: URL(fileURLWithPath: $0)).base64EncodedString() }
+    let client = OllamaClient()
+    guard await client.isRunning() else {
+        print(OllamaError.notRunning.userMessage)
+        exit(3)
+    }
+
+    if prewarm {
+        var warm = PromptBuilder.messages(history: [], userText: "", languageName: language,
+                                          imageBase64: image, placement: placement)
+        warm[warm.count - 1].content = ""
+        let t = ContinuousClock.now
+        for try await _ in client.chat(ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))) {}
+        print("prewarm: \(ms(ContinuousClock.now - t))ms")
+    }
+
+    let messages = PromptBuilder.messages(history: [], userText: question.joined(separator: " "),
+                                          languageName: language, imageBase64: image, placement: placement)
+    let start = ContinuousClock.now
+    var firstToken: Int?
+    var last: ChatChunk?
+    var options = ChatOptions()
+    options.num_ctx = numCtx
+    for try await chunk in client.chat(ChatRequest(model: model, messages: messages, options: options)) {
+        if let text = chunk.message?.content, !text.isEmpty {
+            if firstToken == nil { firstToken = ms(ContinuousClock.now - start) }
+            print(text, terminator: "")
+            fflush(stdout)
+        }
+        last = chunk
+    }
+    let nsToMs = { (v: Int64?) in v.map { "\($0 / 1_000_000)" } ?? "-" }
+    print("\n---\nfirst_token=\(firstToken.map(String.init) ?? "-")ms prompt_eval_count=\(last?.prompt_eval_count.map(String.init) ?? "-") "
+          + "prompt_eval=\(nsToMs(last?.prompt_eval_duration))ms load=\(nsToMs(last?.load_duration))ms "
+          + "eval_count=\(last?.eval_count.map(String.init) ?? "-") total=\(ms(ContinuousClock.now - start))ms")
+}
+
 let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else { usage() }
+if command == "ask" {
+    do {
+        try await ask(Array(args.dropFirst()))
+    } catch let e as OllamaError {
+        print(e.userMessage)
+        exit(e == .notRunning ? 3 : 1)
+    } catch {
+        FileHandle.standardError.write("pipctl: \(error)\n".data(using: .utf8)!)
+        exit(1)
+    }
+    exit(0)
+}
 do {
     switch command {
     case "stt": try stt(Array(args.dropFirst()))
