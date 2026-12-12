@@ -47,6 +47,7 @@ public final class Speaker: NSObject, @preconcurrency AVSpeechSynthesizerDelegat
     public func enqueue(_ sentence: String, languageCode: String) {
         let u = AVSpeechUtterance(string: sentence)
         u.voice = voice(for: languageCode).voice
+        u.rate = SpeechStyle.rate
         queued += 1
         synth.speak(u)
     }

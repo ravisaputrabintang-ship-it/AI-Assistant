@@ -49,6 +49,11 @@ enum TTSChecks {
             expectEqual(point.1, nil, "splitSkipsPointLine rest")
         }
 
+        Harness.run("SpeechStyle") {
+            // A little faster than the macOS default (0.5), not more: 0.53 already shortens speech by 15%.
+            expect(SpeechStyle.rate > 0.5 && SpeechStyle.rate < 0.53, "speechRateLittleFaster")
+        }
+
         Harness.run("VoiceRanker") {
             let samantha = VoiceInfo(identifier: "s", name: "Samantha", language: "en-US", quality: 1, isNovelty: false)
             let daniel1 = VoiceInfo(identifier: "d", name: "Daniel", language: "en-GB", quality: 1, isNovelty: false)
