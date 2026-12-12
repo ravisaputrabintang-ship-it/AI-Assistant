@@ -1,6 +1,7 @@
 import AVFoundation
+import CoreGraphics
 
-/// Permission checks. Screen Recording arrives in M4; the prompt UI in M9.
+/// Permission checks. The prompt UI arrives in M9.
 public enum Permissions {
     public enum Microphone: String {
         case granted, denied, notAsked
@@ -20,4 +21,10 @@ public enum Permissions {
             DispatchQueue.main.async { completion(granted) }
         }
     }
+
+    public static func screenRecordingGranted() -> Bool { CGPreflightScreenCaptureAccess() }
+
+    /// Shows the system prompt the first time; after a denial macOS only allows it in System Settings.
+    @discardableResult
+    public static func requestScreenRecording() -> Bool { CGRequestScreenCaptureAccess() }
 }

@@ -27,6 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var answerTask: Task<Void, Never>?
     private var releasedAt: ContinuousClock.Instant?
     private var isTranscribing = false
+    private var captureTask: Task<Screenshot?, Never>?
+    private var prewarmTask: Task<Void, Never>?
+    private var askedForScreen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = self.settings
@@ -101,7 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch Permissions.microphone() {
         case .granted:
             startRecording()
-            wakeModels()
+            startCaptureAndWake()
         case .notAsked:
             // The system prompt appears now; this press doesn't record.
             updateStatusLine(state: "asking for microphone access")
@@ -269,27 +272,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Called at key press: brings both models back into memory while the user talks.
-    /// On this 8 GB Mac macOS swaps them out when Pip sits idle; without this, speech-to-text took
-    /// 8.8 s instead of 2.8 s and the first word 7.1 s instead of 0.7 s (log, 2026-12-12).
-    /// The model warm-up uses the same system prompt as the real question, so Ollama keeps it cached.
-    private func wakeModels() {
+    /// Called at key press, while the user talks:
+    /// - wakes whisper (macOS swaps both models out when Pip sits idle on this 8 GB Mac; without this,
+    ///   speech-to-text took 8.8 s instead of 2.8 s and the first word 7.1 s instead of 0.7 s);
+    /// - captures the display under the cursor and sends it to the model with the real system prompt,
+    ///   so Ollama has the image evaluated and cached before the question arrives (M5: first token
+    ///   ~0.2 s instead of ~6 s). Without Screen Recording access it warms the text-only prompt.
+    private func startCaptureAndWake() {
         if let recognizer {
             sttQueue.async { PipLog.info("whisper wake \(recognizer.wake())ms") }
         }
         let client = ollama, model = settings.model
-        var warm = PromptBuilder.messages(history: [], userText: "", languageName: "English",
-                                          imageBase64: nil, placement: .afterImage)
-        warm[warm.count - 1].content = ""
-        let request = ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))
-        Task {
-            let started = ContinuousClock.now
-            do {
-                for try await _ in client.chat(request) {}
-                PipLog.info("model wake \(Self.ms(ContinuousClock.now - started))ms")
-            } catch {
-                PipLog.info("model wake failed: \((error as? OllamaError)?.userMessage ?? "\(error)")")
+        guard Permissions.screenRecordingGranted() else {
+            PipLog.info("screen recording not granted; this answer can't see the screen")
+            if !askedForScreen {
+                askedForScreen = true
+                Permissions.requestScreenRecording()
             }
+            captureTask = nil
+            prewarmTask = Task { await Self.prewarm(client: client, model: model, image: nil) }
+            return
+        }
+        let debugDir: URL? = settings.debugMode ? AppPaths.debugDir() : nil
+        let bundleID = Bundle.main.bundleIdentifier ?? "local.pip.Pip"
+        let capture = Task<Screenshot?, Never> {
+            do {
+                let shot = try await ScreenCapturer.captureDisplayUnderCursor(excludingBundleID: bundleID, debugDir: debugDir)
+                PipLog.info("capture \(shot.pixelWidth)x\(shot.pixelHeight) display=\(shot.displayID) \(shot.ms)ms")
+                return shot
+            } catch {
+                PipLog.error("capture failed: \(error)")
+                return nil
+            }
+        }
+        captureTask = capture
+        prewarmTask = Task { await Self.prewarm(client: client, model: model, image: await capture.value?.base64) }
+    }
+
+    /// One-token request with the same system prompt (and image) the question will use.
+    nonisolated private static func prewarm(client: OllamaClient, model: String, image: String?) async {
+        var warm = PromptBuilder.messages(history: [], userText: "", languageName: "English",
+                                          imageBase64: image, placement: .afterImage)
+        warm[warm.count - 1].content = ""
+        let started = ContinuousClock.now
+        do {
+            for try await _ in client.chat(ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))) {}
+            PipLog.info("model prewarm (screen=\(image != nil ? "yes" : "no")) \(ms(ContinuousClock.now - started))ms")
+        } catch {
+            PipLog.info("model prewarm failed: \((error as? OllamaError)?.userMessage ?? "\(error)")")
         }
     }
 
@@ -307,7 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 PipLog.info("replay run \(run) \((path as NSString).lastPathComponent)")
                 self.interruptAnswer()
-                self.wakeModels()
+                self.startCaptureAndWake()
                 try? await Task.sleep(for: .seconds(clip.duration))
                 self.releasedAt = .now
                 self.transcribe(AudioMath.trimSilence(clip))
@@ -321,14 +351,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Streams the model's reply into the bubble and speaks it sentence by sentence.
-    /// No screenshot yet (M4); the language goes after the question (.afterImage, as adopted in M5).
+    /// Sends the screenshot taken at key press; the language goes after the question (.afterImage, M5).
     private func answer(_ t: Transcript) {
         let language = LanguageInfo.englishName(for: t.language)
         updateStatusLine(state: "thinking")
         overlay.show(.thinking(language: language))
-        let messages = PromptBuilder.messages(history: [], userText: t.text, languageName: language,
-                                              imageBase64: nil, placement: .afterImage)
-        let request = ChatRequest(model: settings.model, messages: messages)
+        let model = settings.model
+        let capture = captureTask, prewarm = prewarmTask
         let client = ollama
         let code = t.language
         lastAnswerPhase = nil
@@ -337,6 +366,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var reply = ""
             var splitter = SentenceSplitter()
             var gotToken = false
+            let shot = await capture?.value
+            await prewarm?.value   // the image is evaluated by now, so the question reuses Ollama's cache
+            if let r = self?.releasedAt {
+                PipLog.info("latency release→ready_to_ask=\(Self.ms(ContinuousClock.now - r))ms screen=\(shot != nil ? "yes" : "no")")
+            }
+            let messages = PromptBuilder.messages(history: [], userText: t.text, languageName: language,
+                                                  imageBase64: shot?.base64, placement: .afterImage)
+            let request = ChatRequest(model: model, messages: messages)
             do {
                 for try await chunk in client.chat(request) {
                     guard let self, let piece = chunk.message?.content, !piece.isEmpty else { continue }

@@ -67,3 +67,11 @@ Fixes:
 Tried and rejected: whisper audio_ctx 512 for clips under 10 s. Transcription 0.7 s instead of 2.2 s, but it
 changed the user's real transcripts ("12x7" → "I shall do a blessed kind of two"; "What's on my screen now?" →
 "It's on my screen now."). Full window kept.
+
+## M4 on the user's Mac: screenshot cost (2026-12-12)
+
+Capture verified: 1024×640 JPEG of the display under the cursor, matches the screen, Pip's bubble excluded.
+In-app timings (9% memory free): capture 2.0–4.3 s; model prewarm with the new image 10.4–13.1 s (M5: ~6.4 s);
+"1 tambah 1 berapa?" with screen = 12.2 s release → first audio (text-only run just before: 4.7 s).
+Cancelling the image request does not stop Ollama: a text question sent after cancelling waited 8.3 s
+(1.3 s alone), and the "cancelled" image was then served from cache in 0.26 s.
