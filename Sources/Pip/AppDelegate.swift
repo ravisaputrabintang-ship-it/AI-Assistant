@@ -6,6 +6,7 @@ import PipEngine
 /// Lets files that don't import PipEngine log errors.
 enum PipLogBridge {
     static func error(_ message: String) { PipLog.error(message) }
+    static func info(_ message: String) { PipLog.info(message) }
 }
 
 @MainActor
@@ -14,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let statusLine = NSMenuItem(title: "Pip — starting", action: nil, keyEquivalent: "")
     private let debugItem = NSMenuItem(title: "Debug Mode", action: #selector(toggleDebug), keyEquivalent: "")
+    private let internetItem = NSMenuItem(title: "Allow Internet", action: #selector(toggleInternet), keyEquivalent: "")
+    private let keyItem = NSMenuItem(title: "Gemini API Key…", action: #selector(showKeyWindow), keyEquivalent: "")
+    let keyStore = GeminiKeyStore()
+    private var lastState = "starting"
     private var hotkey: HotkeyManager!
     private var activeHotkey: HotkeyChoice?
     private var pressedAt: ContinuousClock.Instant?
@@ -530,6 +535,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         debugItem.state = settings.debugMode ? .on : .off
         menu.addItem(debugItem)
         menu.addItem(.separator())
+        internetItem.target = self
+        internetItem.state = settings.allowInternet ? .on : .off
+        menu.addItem(internetItem)
+        keyItem.target = self
+        menu.addItem(keyItem)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Pip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
         statusItem.menu = menu
@@ -544,7 +555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusLine(state: String) {
         let key = activeHotkey?.displayName ?? "no hotkey (registration failed)"
-        statusLine.title = "Pip — \(state) · hold \(key)"
+        lastState = state
+        let brain = settings.allowInternet && keyStore.hasKey ? "online (Gemini)" : "local"
+        statusLine.title = "Pip — \(state) · hold \(key) · \(brain)"
     }
 
     @objc private func startNewChat() {
@@ -558,5 +571,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.debugMode.toggle()
         debugItem.state = settings.debugMode ? .on : .off
         PipLog.info("debug mode \(settings.debugMode ? "on" : "off")")
+    }
+
+    @objc private func toggleInternet() {
+        if settings.allowInternet {
+            settings.allowInternet = false
+            PipLog.info("allow internet off")
+        } else if keyStore.hasKey {
+            settings.allowInternet = true
+            PipLog.info("allow internet on")
+        } else {
+            // No key yet: ask for one; the switch turns on only after a successful Save.
+            openKeyWindow(turnOnAfterSave: true)
+            return
+        }
+        refreshInternetUI()
+    }
+
+    @objc private func showKeyWindow() { openKeyWindow(turnOnAfterSave: false) }
+
+    private func openKeyWindow(turnOnAfterSave: Bool) {
+        GeminiKeyWindowController.show(
+            store: keyStore,
+            onSaved: { [weak self] in
+                guard let self else { return }
+                if turnOnAfterSave {
+                    self.settings.allowInternet = true
+                    PipLog.info("allow internet on")
+                }
+                self.refreshInternetUI()
+            },
+            onRemoved: { [weak self] in
+                guard let self else { return }
+                if self.settings.allowInternet {
+                    self.settings.allowInternet = false
+                    PipLog.info("allow internet off")
+                }
+                self.refreshInternetUI()
+            })
+    }
+
+    private func refreshInternetUI() {
+        internetItem.state = settings.allowInternet ? .on : .off
+        updateStatusLine(state: lastState)
     }
 }

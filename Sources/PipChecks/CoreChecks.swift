@@ -29,5 +29,13 @@ enum CoreChecks {
             expectEqual(reread.preferredLanguages, ["en", "ja"], "settingsRoundTrip languages")
             expectEqual(reread.hotkey, .controlOptionSpace, "settingsRoundTrip hotkey")
         }
+
+        Harness.run("PipSettings online") {
+            let suite = "pipchecks-\(UUID())"
+            let fresh = UserDefaults(suiteName: suite)!
+            defer { fresh.removePersistentDomain(forName: suite) }
+            expectEqual(PipSettings(defaults: fresh).allowInternet, false, "internetOffByDefault")
+            expectEqual(PipSettings(defaults: fresh).geminiModel, "gemini-3.8-flash", "geminiModelDefault")
+        }
     }
 }
