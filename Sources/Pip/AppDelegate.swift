@@ -273,7 +273,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAnswerPhase: BubblePhase?
     /// Picks Gemini or the local model for each question and remembers Gemini failures for back-off.
     private var chooser = BrainChooser()
-    /// The answer streaming now, so switching the internet off can stop an online one.
+    /// The latest question's answer, so switching the internet off can stop an online one. Set by each
+    /// question, nil once interrupted; all speech comes from it (stale answers are cancelled first).
     private var currentAnswer: StreamedAnswer?
     private let network = NetworkWatcher()
     /// Ephemeral: no cookies or cache from Gemini requests are kept on disk.
@@ -599,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if answerTask != nil || speaker.isSpeaking { PipLog.info("interrupting the current answer") }
         answerTask?.cancel()
         answerTask = nil
+        currentAnswer = nil
         speaker.stop()
     }
 
@@ -714,12 +716,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Allow Internet goes off (the switch, or the key was removed). An online answer in progress stops
-    /// at once, so nothing more is sent.
+    /// Allow Internet goes off (the switch, or the key was removed). An online answer stops at once, as
+    /// the hotkey would stop it: while Gemini still sends it and while it is still spoken. A local answer
+    /// (also one that fell back) goes on.
     private func turnInternetOff() {
         settings.allowInternet = false
         PipLog.info("allow internet off")
-        if answerTask != nil, currentAnswer?.isOnline == true {
+        if currentAnswer?.isOnline == true, answerTask != nil || speaker.isSpeaking {
             interruptAnswer()
             updateStatusLine(state: "idle")
             overlay.show(lastAnswerPhase ?? .message("Internet off — answer stopped."), hideAfter: 4)
