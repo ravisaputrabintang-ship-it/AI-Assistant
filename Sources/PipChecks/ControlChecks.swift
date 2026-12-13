@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import PipCore
 import PipEngine
@@ -293,6 +294,24 @@ enum ControlChecks {
             }
             expect(wasCancelled, "the waiting task was cancelled")
             expect(elapsed >= .milliseconds(190), "the wait ran in full while cancelled")
+        }
+
+        Harness.run("SecureDecision") {
+            func d(_ on: Bool = false, focus: AXError = .success, roleErr: AXError = .success, role: String? = "AXTextField",
+                   subErr: AXError = .success, sub: String? = nil) -> Bool {
+                MacController.secureDecision(secureInputOn: on, focusError: focus, roleError: roleErr, role: role,
+                                             subroleError: subErr, subrole: sub)
+            }
+            expect(d(true, focus: .noValue), "secure input on -> true, even with nothing focused")
+            expect(d(focus: .noValue) == false, "nothing focused -> false")
+            expect(d(focus: .cannotComplete), "focus read error -> true")
+            expect(d(roleErr: .cannotComplete), "role read error -> true")
+            expect(d(role: "AXSecureTextField"), "role AXSecureTextField -> true")
+            expect(d(subErr: .noValue) == false, "subrole noValue -> false")
+            expect(d(subErr: .attributeUnsupported) == false, "subrole attributeUnsupported -> false (System Settings outline)")
+            expect(d(subErr: .cannotComplete), "subrole cannotComplete -> true")
+            expect(d(sub: "AXSecureTextField"), "subrole AXSecureTextField -> true")
+            expect(d(sub: "AXSearchField") == false, "ordinary subrole -> false")
         }
 
         Harness.run("PromptBuilderControl") {

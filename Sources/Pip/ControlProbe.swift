@@ -20,18 +20,19 @@ enum ControlProbe {
         }
 
         PipLog.info("probe listenAccess=\(CGPreflightListenEventAccess()) postAccess=\(CGPreflightPostEventAccess())")
-        let carbon = registerCarbonEsc()
-        defer { carbon.map { _ = UnregisterEventHotKey($0) } }
 
         let watcher = StopWatcher()
         let controller = MacController()
         var ownEventReported = false
         var testingOwnEvent = true
+        var testingUnmarked = false
+        var unmarkedSeen = false
 
         @discardableResult
         func arm() -> Bool {
             let ok = watcher.start { reason in
                 if testingOwnEvent { ownEventReported = true }
+                if testingUnmarked, reason == "user-key" { unmarkedSeen = true }
                 PipLog.info("probe stop reason=\(reason)")
                 let again = arm()
                 PipLog.info(again ? "probe rearm=true" : "probe rearm=false secureInput=\(IsSecureEventInputEnabled())")
@@ -46,6 +47,15 @@ enum ControlProbe {
             testingOwnEvent = false
             PipLog.info("probe own-event ignored=\(!ownEventReported)")
             if ownEventReported { arm() }   // it fired once; re-arm for the user part
+            // The marked press above proves nothing about whether NSEvent sees keys at all: post one unmarked.
+            testingUnmarked = true
+            for down in [true, false] {
+                CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_F19), keyDown: down)?.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(for: .seconds(1))
+            testingUnmarked = false
+            PipLog.info("probe unmarked-key seen=\(unmarkedSeen)")
+            arm()
         } else {
             testingOwnEvent = false
             PipLog.info("probe own-event ignored=n/a (watcher not running)")
@@ -57,8 +67,7 @@ enum ControlProbe {
             if let front = NSWorkspace.shared.frontmostApplication, let id = front.bundleIdentifier?.lowercased(),
                id == "com.google.chrome" || id.contains("chromium") || id.contains("electron")
                 || id == "com.anthropic.claudefordesktop", manualAXDone.insert(front.processIdentifier).inserted {
-                let r = AXUIElementSetAttributeValue(AXUIElementCreateApplication(front.processIdentifier),
-                                                     "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                let r = controller.enableAccessibility(pid: front.processIdentifier)
                 PipLog.info("probe manualAX app=\(id) result=\(r.rawValue)")
             }
             let at = CGEvent(source: nil)?.location ?? .zero
@@ -100,34 +109,5 @@ enum ControlProbe {
         let err = AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &found)
         guard err == .success, let found else { return "err\(err.rawValue)" }
         return attr(found, kAXRoleAttribute as String)
-    }
-
-    private static let escSignature: OSType = 0x5049_5045 // 'PIPE', distinct from HotkeyManager's 'PIPH'
-
-    /// Registers plain Escape as a Carbon hotkey (the mechanism the push-to-talk hotkey uses) to compare with
-    /// the NSEvent watcher. Logs "probe carbon-esc" when it fires.
-    private static func registerCarbonEsc() -> EventHotKeyRef? {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-            var id = EventHotKeyID()
-            let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                           EventParamType(typeEventHotKeyID), nil,
-                                           MemoryLayout<EventHotKeyID>.size, nil, &id)
-            guard status == noErr, id.signature == ControlProbe.escSignature else { return OSStatus(eventNotHandledErr) }
-            PipLog.info("probe carbon-esc")
-            return noErr
-        }, 1, &spec, nil, nil)
-        guard installed == noErr else {
-            PipLog.info("probe carbon-esc-register=\(installed)")
-            return nil
-        }
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: escSignature, id: 1),
-                                         GetApplicationEventTarget(), 0, &ref)
-        guard status == noErr else {
-            PipLog.info("probe carbon-esc-register=\(status)")
-            return nil
-        }
-        return ref
     }
 }

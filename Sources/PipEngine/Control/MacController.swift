@@ -181,23 +181,48 @@ public final class MacController {
         return el
     }
 
-    /// True when the focused element is a secure text field. Fails closed: nothing focused (kAXErrorNoValue)
-    /// is false; any other Accessibility error reading the focused element, its role or its subrole is true,
-    /// so a page that hides its tree or a timeout is treated as "do not type".
+    /// The decision behind `focusedElementIsSecure()`, pure so it can be checked. True ("do not type") when:
+    /// secure event input is on (browsers and NSSecureTextField turn it on for password fields, also when
+    /// their AX tree is hidden); reading the focused element failed with anything but `.noValue`; reading its
+    /// role failed; the role is AXSecureTextField; a subrole read failed with anything but `.noValue` /
+    /// `.attributeUnsupported` (those two mean "no subrole"); or the subrole is AXSecureTextField.
+    /// Nothing focused (`.noValue`) is false.
+    public nonisolated static func secureDecision(secureInputOn: Bool, focusError: AXError,
+                                                  roleError: AXError, role: String?,
+                                                  subroleError: AXError, subrole: String?) -> Bool {
+        if secureInputOn { return true }
+        if focusError == .noValue { return false }
+        guard focusError == .success else { return true }
+        guard roleError == .success else { return true }
+        if role == "AXSecureTextField" { return true }
+        if subroleError == .noValue || subroleError == .attributeUnsupported { return false }
+        guard subroleError == .success else { return true }
+        return subrole == "AXSecureTextField"
+    }
+
+    /// True when typing now could land in a password field. Fails closed (see `secureDecision`).
     public func focusedElementIsSecure() -> Bool {
+        let secureInput = IsSecureEventInputEnabled()
+        if secureInput { return true }
         var v: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(Self.systemWide(), kAXFocusedUIElementAttribute as CFString, &v)
-        if err == .noValue { return false }
-        guard err == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return true }
-        let el = v as! AXUIElement
-        var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .success else { return true }
-        if (role as? String) == "AXSecureTextField" { return true }
-        var sub: CFTypeRef?
-        let subErr = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &sub)
-        if subErr == .noValue { return false }   // no subrole is normal
-        guard subErr == .success else { return true }
-        return (sub as? String) == "AXSecureTextField"
+        var focusErr = AXUIElementCopyAttributeValue(Self.systemWide(), kAXFocusedUIElementAttribute as CFString, &v)
+        if focusErr == .success, v == nil || CFGetTypeID(v!) != AXUIElementGetTypeID() { focusErr = .failure }
+        var role: CFTypeRef?, sub: CFTypeRef?
+        var roleErr = AXError.success, subErr = AXError.success
+        if focusErr == .success, let v {
+            let el = v as! AXUIElement
+            roleErr = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role)
+            subErr = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &sub)
+        }
+        return Self.secureDecision(secureInputOn: secureInput, focusError: focusErr,
+                                   roleError: roleErr, role: role as? String,
+                                   subroleError: subErr, subrole: sub as? String)
+    }
+
+    /// Asks an Electron/Chromium app to expose its accessibility tree (`AXManualAccessibility`). Returns the AXError.
+    @discardableResult
+    public func enableAccessibility(pid: pid_t) -> AXError {
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
     /// Title, description, help and string value (≤ 100 chars) of the element at a global top-left point,

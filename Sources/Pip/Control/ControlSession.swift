@@ -70,11 +70,13 @@ final class ControlSession {
             let secure = IsSecureEventInputEnabled()
             PipLog.info("control not started reason=no-stop-watcher secure_input=\(secure)")
             end(secure ? "Secure input is on (a password field may be active), so I can't watch for the stop key and won't start."
-                       : "I can't watch for the stop key, so I won't start.")
+                       : "I can't watch for the stop key (Accessibility is off, or another app holds Esc), so I won't start.")
             return
         }
         PipLog.info("control start steps=\(plan.steps.count)")
         target.activate()
+        let manual = controller.enableAccessibility(pid: target.processIdentifier)
+        PipLog.info("control manualAX app=\(target.bundleIdentifier ?? "-") result=\(manual.rawValue)")
         anchor = controller.frontWindowCenter(pid: target.processIdentifier) ?? CGEvent(source: nil)?.location ?? .zero
         loopTask = Task { [weak self] in await self?.loop() }
     }
@@ -254,7 +256,12 @@ final class ControlSession {
         switch action {
         case .keys(let combo):
             PipLog.info("control action #\(n) \(action.logDescription)")
-            controller.press(combo)
+            if combo.key == "escape", combo.modifiers.isEmpty {
+                // Pip's own Esc must reach the app, not stop the run: the watcher lets go of Esc around it.
+                await watcher.releasingEsc { controller.press(combo) }
+            } else {
+                controller.press(combo)
+            }
         case .type(let text):
             PipLog.info("control action #\(n) \(action.logDescription)")
             await controller.type(text)
