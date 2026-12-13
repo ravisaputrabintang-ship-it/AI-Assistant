@@ -166,18 +166,37 @@ public final class MacController {
             || string(el, kAXSubroleAttribute as String) == "AXSecureTextField"
     }
 
+    /// The system-wide element with a 1 s messaging timeout (the default is 6 s, on the main thread).
+    private static func systemWide() -> AXUIElement {
+        let el = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(el, 1.0)
+        return el
+    }
+
+    /// True when the focused element is a secure text field. Fails closed: nothing focused (kAXErrorNoValue)
+    /// is false; any other Accessibility error reading the focused element, its role or its subrole is true,
+    /// so a page that hides its tree or a timeout is treated as "do not type".
     public func focusedElementIsSecure() -> Bool {
         var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &v) == .success,
-              let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return false }
-        return Self.isSecure(v as! AXUIElement)
+        let err = AXUIElementCopyAttributeValue(Self.systemWide(), kAXFocusedUIElementAttribute as CFString, &v)
+        if err == .noValue { return false }
+        guard err == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return true }
+        let el = v as! AXUIElement
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .success else { return true }
+        if (role as? String) == "AXSecureTextField" { return true }
+        var sub: CFTypeRef?
+        let subErr = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &sub)
+        if subErr == .noValue { return false }   // no subrole is normal
+        guard subErr == .success else { return true }
+        return (sub as? String) == "AXSecureTextField"
     }
 
     /// Title, description, help and string value (≤ 100 chars) of the element at a global top-left point,
     /// joined with " | "; if all are empty, tries up to 2 parents. Secure fields contribute no value.
     public func label(at p: CGPoint) -> String? {
         var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &found) == .success,
+        guard AXUIElementCopyElementAtPosition(Self.systemWide(), Float(p.x), Float(p.y), &found) == .success,
               var el = found else { return nil }
         for level in 0...2 {
             var parts: [String] = []

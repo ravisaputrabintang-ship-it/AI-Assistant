@@ -22,21 +22,27 @@ enum ControlProbe {
         var ownEventReported = false
         var testingOwnEvent = true
 
-        func arm() {
+        @discardableResult
+        func arm() -> Bool {
             let ok = watcher.start { reason in
                 if testingOwnEvent { ownEventReported = true }
                 PipLog.info("probe stop reason=\(reason)")
                 arm()
             }
             if !ok { PipLog.error("probe watcher could not start (secure input on, or monitor failed)") }
+            return ok
         }
-        arm()
 
-        controller.press(KeyCombo(key: "f19", modifiers: []))
-        try? await Task.sleep(for: .seconds(1))
-        testingOwnEvent = false
-        PipLog.info("probe own-event ignored=\(!ownEventReported)")
-        if ownEventReported { arm() }   // it fired once; re-arm for the user part
+        if arm() {
+            controller.press(KeyCombo(key: "f19", modifiers: []))
+            try? await Task.sleep(for: .seconds(1))
+            testingOwnEvent = false
+            PipLog.info("probe own-event ignored=\(!ownEventReported)")
+            if ownEventReported { arm() }   // it fired once; re-arm for the user part
+        } else {
+            testingOwnEvent = false
+            PipLog.info("probe own-event ignored=n/a (watcher not running)")
+        }
 
         let end = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < end {
