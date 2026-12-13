@@ -17,8 +17,9 @@ public final class NetworkWatcher: @unchecked Sendable {
     /// True when the current path is satisfied. Never waits on the network; safe to read from any thread.
     public var isUp: Bool { satisfied.withLock { $0 } ?? false }
 
-    /// Starts watching. Call once. Logs only when the status changes.
-    public func start() {
+    /// Starts watching. Call once. Logs only when the status changes, and then calls `onChange` (on the
+    /// watcher's queue) with the new status; the first report always counts as a change.
+    public func start(onChange: (@Sendable (Bool) -> Void)? = nil) {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let up = path.status == .satisfied
@@ -27,7 +28,10 @@ public final class NetworkWatcher: @unchecked Sendable {
                 last = up
                 return changed
             }
-            if changed { PipLog.info("network \(up ? "up" : "down")") }
+            if changed {
+                PipLog.info("network \(up ? "up" : "down")")
+                onChange?(up)
+            }
         }
         monitor.start(queue: queue)
     }

@@ -36,6 +36,11 @@ public final class OllamaClient: @unchecked Sendable {
         }
     }
 
+    /// Drops `model` from Ollama's memory now (see `ChatRequest.unload`).
+    public func unload(model: String) async throws {
+        for try await _ in chat(.unload(model: model)) {}
+    }
+
     /// Streams the reply chunk by chunk.
     public func chat(_ request: ChatRequest) -> AsyncThrowingStream<ChatChunk, Error> {
         AsyncThrowingStream { continuation in

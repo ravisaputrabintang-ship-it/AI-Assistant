@@ -56,8 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // Watches the network path only (sends nothing); each question's brain choice reads it.
-        network.start()
+        // Watches the network path only (sends nothing); each question's brain choice reads it. Its first
+        // report (at once) also decides whether the local model is loaded at launch.
+        network.start { up in
+            Task { @MainActor [weak self] in self?.syncLocalModel(up ? "network up" : "network down") }
+        }
         setUpStatusItem()
         hotkey = HotkeyManager(
             onPress: { [weak self] in self?.hotkeyDown() },
@@ -69,7 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AudioRecorder.warmUp()
         }
         loadRecognizer()
-        warmModel()
         speaker.onFirstAudio = { [weak self] in
             // Once per answer: the speech queue can run dry between sentences and start again.
             guard let self, let t = self.releasedAt, !self.firstAudioLogged else { return }
@@ -280,12 +282,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Ephemeral: no cookies or cache from Gemini requests are kept on disk.
     private let geminiSession = URLSession(configuration: .ephemeral)
 
-    /// Loads the model into memory at launch, so the first question isn't a cold start (~11 s).
+    /// Whether the local model should be in memory: only while it may answer (frees ~2.7 GB while online).
+    private var keeper = LocalModelKeeper()
+
+    /// Loads the local model when it would answer the next question and unloads it while Gemini would.
+    /// Called when the network, the Allow Internet switch, the key or Gemini's back-off changes, and at key press.
+    private func syncLocalModel(_ why: String) {
+        guard let action = keeper.update(for: chooseBrain()) else { return }
+        switch action {
+        case .load:
+            PipLog.info("local model load (\(why))")
+            warmModel()
+        case .unload:
+            let client = ollama, model = settings.model
+            Task { @MainActor [weak self] in
+                do {
+                    try await client.unload(model: model)
+                    PipLog.info("local model unloaded (\(why))")
+                } catch {
+                    PipLog.error("local model unload failed: \((error as? OllamaError)?.userMessage ?? "\(error)")")
+                    self?.keeper.markUnknown()
+                }
+            }
+        }
+    }
+
+    /// Loads the model into memory, so the first local question isn't a cold start (~11 s).
     private func warmModel() {
         let client = ollama, model = settings.model
-        Task {
+        Task { @MainActor [weak self] in
             guard await client.isRunning() else {
-                PipLog.error("Ollama isn't running at launch")
+                PipLog.error("Ollama isn't running; the local model isn't loaded")
+                self?.keeper.markUnknown()
                 return
             }
             let started = ContinuousClock.now
@@ -297,8 +325,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 PipLog.info("model \(model) warm in \(Self.ms(ContinuousClock.now - started))ms")
             } catch let e as OllamaError {
                 PipLog.error("model warm-up failed: \(e.userMessage)")
+                self?.keeper.markUnknown()
             } catch {
                 PipLog.error("model warm-up failed: \(error)")
+                self?.keeper.markUnknown()
             }
         }
     }
@@ -315,6 +345,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sttQueue.async { PipLog.info("whisper wake \(recognizer.wake())ms") }
         }
         let client = ollama, model = settings.model
+        // The local model is warmed only when it would answer; while online it stays unloaded.
+        let brain = chooseBrain()
+        let localMayAnswer = brain != .online
+        if localMayAnswer {
+            _ = keeper.update(for: brain)   // the prewarm below loads it
+        } else {
+            syncLocalModel("online")
+        }
+        func startPrewarm() {
+            prewarmTask = localMayAnswer ? Task { await Self.prewarm(client: client, model: model, image: nil) } : nil
+        }
         guard Permissions.screenRecordingGranted() else {
             PipLog.info("screen recording not granted; this answer can't see the screen")
             if !askedForScreen {
@@ -322,10 +363,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Permissions.requestScreenRecording()
             }
             captureTask = nil
-            prewarmTask = Task { await Self.prewarm(client: client, model: model, image: nil) }
+            startPrewarm()
             return
         }
-        prewarmTask = Task { await Self.prewarm(client: client, model: model, image: nil) }
+        startPrewarm()
         let debugDir: URL? = settings.debugMode ? AppPaths.debugDir() : nil
         let bundleID = Bundle.main.bundleIdentifier ?? "local.pip.Pip"
         let capture = Task<Screenshot?, Never> {
@@ -430,7 +471,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             if shot != nil {
-                let (needed, how, ms) = await ScreenRouterClient.needsScreen(client: client, model: model, question: t.text)
+                // Online, Gemini answers the yes/no question: the local model is unloaded then.
+                let (needed, how, ms) = online
+                    ? await ScreenRouterClient.needsScreen(question: t.text, via: "gemini",
+                                                           ask: Self.askGemini(self?.geminiClient()))
+                    : await ScreenRouterClient.needsScreen(client: client, model: model, question: t.text)
                 PipLog.info("route screen=\(needed ? "yes" : "no") by=\(how) \(ms)ms")
                 if needed {
                     self?.overlay.show(.looking(language: language))
@@ -453,6 +498,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The client checks the switch again just before sending: read live from the same UserDefaults
+    /// (thread-safe) through a fresh PipSettings, which isn't Sendable itself.
+    private func geminiClient() -> GeminiClient {
+        let keyStore = self.keyStore
+        return GeminiClient(model: settings.geminiModel, key: { keyStore.load() },
+                            internetAllowed: { PipSettings().allowInternet }, session: geminiSession)
+    }
+
+    /// Seconds the screen router waits for Gemini's yes/no before sending the screenshot anyway.
+    static let routerTimeout: Double = 4
+
+    /// Asks Gemini a short question and returns its reply text; fails after `routerTimeout`.
+    nonisolated static func askGemini(_ gemini: GeminiClient?) -> @Sendable ([ChatMessage]) async throws -> String {
+        { messages in
+            guard let gemini else { throw CancellationError() }
+            return try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask {
+                    var reply = ""
+                    for try await piece in gemini.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
+                        reply += piece
+                    }
+                    return reply
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(routerTimeout))
+                    throw GeminiError.failure(.timeout)
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? ""
+            }
+        }
+    }
+
     /// The brain for a question asked now.
     private func chooseBrain() -> Brain {
         let allowed = settings.allowInternet
@@ -464,11 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Streams the answer from Gemini; a timer gives up if no text has come within `BrainChooser.firstTextTimeout`.
     /// Returns true when the local model should answer instead: Gemini failed before any text was shown.
     private func answerOnline(_ messages: [ChatMessage], into streamed: StreamedAnswer) async -> Bool {
-        let keyStore = self.keyStore
-        // The client checks the switch again just before sending: read live from the same UserDefaults
-        // (thread-safe) through a fresh PipSettings, which isn't Sendable itself.
-        let gemini = GeminiClient(model: settings.geminiModel, key: { keyStore.load() },
-                                  internetAllowed: { PipSettings().allowInternet }, session: geminiSession)
+        let gemini = geminiClient()
         let stream = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }   // stopped before it started: send nothing
             for try await piece in gemini.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
@@ -503,6 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let failure = FallbackRule.shouldFallBack(error: error, gotText: streamed.gotText) {
             chooser.recordFailure(failure, at: Date())
             PipLog.info("brain=online→local reason=\(failure.logReason)")
+            syncLocalModel("gemini failed")   // the local model answers this one and those during the back-off
             streamed.isOnline = false
             updateStatusLine(state: "thinking")   // "Gemini key not accepted" shows at once
             return true
@@ -716,6 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings.allowInternet = true
             PipLog.info("allow internet on")
             refreshInternetUI()
+            syncLocalModel("internet on")
         } else {
             // No key yet: ask for one; the switch turns on only after a successful Save.
             openKeyWindow(turnOnAfterSave: true)
@@ -734,6 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.show(lastAnswerPhase ?? .message("Internet off — answer stopped."), hideAfter: 4)
         }
         refreshInternetUI()
+        syncLocalModel("internet off")
     }
 
     @objc private func showKeyWindow() { openKeyWindow(turnOnAfterSave: false) }
@@ -749,6 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     PipLog.info("allow internet on")
                 }
                 self.refreshInternetUI()
+                self.syncLocalModel("key saved")
             },
             onRemoved: { [weak self] in
                 guard let self else { return }

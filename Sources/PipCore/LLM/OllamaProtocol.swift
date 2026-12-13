@@ -35,6 +35,14 @@ public struct ChatRequest: Encodable, Sendable {
         self.messages = messages
         self.options = options
     }
+
+    /// Asks Ollama to drop `model` from memory now: no messages and keep_alive 0 (Ollama replies
+    /// done_reason "unload"; tried 2026-12-13). It doesn't load the model if it wasn't loaded.
+    public static func unload(model: String) -> ChatRequest {
+        var r = ChatRequest(model: model, messages: [])
+        r.keep_alive = "0s"
+        return r
+    }
 }
 
 public struct ChatChunk: Decodable, Sendable {

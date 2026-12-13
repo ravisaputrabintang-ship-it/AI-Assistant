@@ -98,6 +98,55 @@ enum BrainChecks {
                         "failureOtherBadRequest")
         }
 
+        Harness.run("LocalModelKeeper") {
+            // Online: the local model is unloaded once; offline: loaded once. No repeat requests.
+            var k = LocalModelKeeper()
+            expectEqual(k.update(for: .online), .unload, "keeperUnloadsWhenOnline")
+            expectEqual(k.update(for: .online), nil, "keeperUnloadsOnce")
+            expectEqual(k.update(for: .local(reason: "internet-off")), .load, "keeperLoadsWhenOffline")
+            expectEqual(k.update(for: .local(reason: "network-down")), nil, "keeperLoadsOnce")
+            expectEqual(k.update(for: .online), .unload, "keeperUnloadsAgain")
+            // A failed request leaves the state unknown, so the next update tries again.
+            k.markUnknown()
+            expectEqual(k.update(for: .online), .unload, "keeperRetriesAfterFailure")
+        }
+
+        Harness.run("OllamaUnload") {
+            // Ollama unloads a model on a chat request with no messages and keep_alive 0 (tried 2026-12-13:
+            // done_reason "unload", llama-server gone, ~2.7 GB freed).
+            let data = try! JSONEncoder().encode(ChatRequest.unload(model: "qwen3-vl:2b-instruct"))
+            let json = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+            expectEqual(json["model"] as? String, "qwen3-vl:2b-instruct", "unloadModel")
+            expectEqual((json["messages"] as? [Any])?.count, 0, "unloadNoMessages")
+            expectEqual(json["keep_alive"] as? String, "0s", "unloadKeepAliveZero")
+        }
+
+        Harness.run("ScreenRouterVia") {
+            // Online, the yes/no question goes to Gemini (the local model is unloaded); same rules otherwise.
+            let asked = try! runBlocking {
+                await ScreenRouterClient.needsScreen(question: "What does this mean?", via: "gemini") { _ in "Yes." }
+            }
+            expectEqual(asked.0, true, "routerViaAnswerYes")
+            expectEqual(asked.1, "gemini", "routerViaLabel")
+            let no = try! runBlocking {
+                await ScreenRouterClient.needsScreen(question: "Is this a good idea?", via: "gemini") { _ in "no" }
+            }
+            expectEqual(no.0, false, "routerViaAnswerNo")
+            let keyword = try! runBlocking {
+                await ScreenRouterClient.needsScreen(question: "What's on my screen?", via: "gemini") { _ in
+                    throw GeminiError.noKey   // must not be asked
+                }
+            }
+            expectEqual(keyword.1, "keyword", "routerViaKeywordSkipsAsk")
+            let failed = try! runBlocking {
+                await ScreenRouterClient.needsScreen(question: "What does this mean?", via: "gemini") { _ in
+                    throw GeminiError.failure(.timeout)
+                }
+            }
+            expectEqual(failed.0, true, "routerViaFailedSendsScreen")
+            expectEqual(failed.1, "gemini-failed", "routerViaFailedLabel")
+        }
+
         Harness.run("AnswerFallback") {
             // Gemini failed before any text: this question is answered locally, and the reason is kept.
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.quota), gotText: false), .quota, "fallbackOnQuota")

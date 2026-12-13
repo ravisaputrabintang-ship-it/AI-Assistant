@@ -26,7 +26,15 @@ public struct GeminiKeyStore: Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    public var hasKey: Bool { load() != nil }
+    /// Whether a key is saved. Reads only the item's attributes, never the key itself, so macOS never asks
+    /// the user to allow access here. (Reading the key can ask after a rebuild; doing that for the menu's
+    /// status line froze Pip at launch until the prompt was answered: 20 minutes on 2026-12-12.)
+    public var hasKey: Bool {
+        var query = identity
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnAttributes as String] = true
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
 
     /// Saves the key, replacing any existing one.
     public func save(_ key: String) throws {
