@@ -9,9 +9,12 @@ public enum PointOrder: Sendable {
 
 /// Maps Gemini's `point_2d` (0–1000 of the screenshot) to pixels and to global screen points.
 public enum ControlPoint {
-    /// Set from the click-accuracy measurement (`--control-selftest`). Left at `.xy` until that run is
-    /// done; the measured numbers and date go here when it is.
-    public static let order: PointOrder = .xy
+    /// Set from the click-accuracy gate (`--control-selftest`), gemini-3.5-flash-lite, 1024x640 synthetic
+    /// image, 2026-12-13: native prompt (asks for {"point_2d":[y,x]}, y first) -> yx 10/10, 1-8 px off;
+    /// plain x-first prompt -> xy 5/10, yx 3/10; thinking low with x-first prompt -> xy 4/10, yx 4/10.
+    /// So the model must be asked for {"point_2d":[y,x]} with y first (the native prompt wording); an
+    /// x-first request makes it mix orders.
+    public static let order: PointOrder = .yx
 
     /// First `"point_2d"` followed by `[a, b]`; the numbers in the order written. Nil if absent or malformed.
     public static func parsePoint2D(_ text: String) -> (Double, Double)? {
