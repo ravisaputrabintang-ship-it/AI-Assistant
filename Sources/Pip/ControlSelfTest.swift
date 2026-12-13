@@ -56,19 +56,34 @@ enum ControlSelfTest {
             PipLog.info("controltest: could not render test image")
             return
         }
-        PipLog.info("controltest start model=\(settings.geminiModel) image=\(width)x\(height) bytes=\(jpeg.count)")
+        let args = CommandLine.arguments
+        var variant = "plain"
+        if let i = args.firstIndex(of: "--control-variant"), i + 1 < args.count { variant = args[i + 1] }
+        guard ["plain", "native", "thinking"].contains(variant) else {
+            PipLog.info("controltest: unknown variant (use plain, native or thinking)")
+            return
+        }
+        let thinking = variant == "thinking" ? GeminiSelfTest.candidateThinking : GeminiProtocol.defaultThinking
+        PipLog.info("controltest start variant=\(variant) model=\(settings.geminiModel) image=\(width)x\(height) bytes=\(jpeg.count)")
         let allowed = settings.allowInternet
         let client = GeminiClient(model: settings.geminiModel, key: { key }, internetAllowed: { allowed })
         let size = CGSize(width: width, height: height)
 
+        let imageB64 = jpeg.base64EncodedString()
         var hitsXY = 0
         var hitsYX = 0
         for (i, t) in targets.enumerated() {
             if i > 0 { try? await Task.sleep(for: .seconds(5)) }
-            let prompt = "Give the point_2d of \(t.prompt) in this image as {\"point_2d\":[x,y]} using 0–1000 "
-                + "coordinates (x from the left edge, y from the top edge). Reply with that JSON only."
-            let msg = ChatMessage(role: "user", content: prompt, images: [jpeg.base64EncodedString()])
-            let (reply, failure) = await ask(client, [msg])
+            let prompt: String
+            if variant == "native" {
+                prompt = "Point to \(t.prompt) in this image. Reply with JSON only: {\"point_2d\":[y,x]} where y is "
+                    + "from the top edge and x from the left edge, both normalized to 0–1000."
+            } else {
+                prompt = "Give the point_2d of \(t.prompt) in this image as {\"point_2d\":[x,y]} using 0–1000 "
+                    + "coordinates (x from the left edge, y from the top edge). Reply with that JSON only."
+            }
+            let msg = ChatMessage(role: "user", content: prompt, images: [imageB64])
+            let (reply, failure) = await ask(client, [msg], thinking)
             guard let raw = ControlPoint.parsePoint2D(reply) else {
                 PipLog.info("controltest \(t.name) hit_xy=false hit_yx=false dist_xy=- dist_yx=- "
                             + "(no point; \(failure ?? "no point_2d in reply"))")
@@ -83,7 +98,7 @@ enum ControlSelfTest {
             PipLog.info("controltest \(t.name) hit_xy=\(hx) hit_yx=\(hy) "
                         + "dist_xy=\(distance(xy, t.rect)) dist_yx=\(distance(yx, t.rect))")
         }
-        PipLog.info("controltest hits xy=\(hitsXY)/\(targets.count) yx=\(hitsYX)/\(targets.count)")
+        PipLog.info("controltest hits variant=\(variant) xy=\(hitsXY)/\(targets.count) yx=\(hitsYX)/\(targets.count)")
         PipLog.info("controltest done")
     }
 
@@ -92,11 +107,12 @@ enum ControlSelfTest {
         Int(hypot(p.x - r.midX, p.y - r.midY).rounded())
     }
 
-    private static func ask(_ client: GeminiClient, _ messages: [ChatMessage]) async -> (String, String?) {
+    private static func ask(_ client: GeminiClient, _ messages: [ChatMessage],
+                            _ thinking: ThinkingSetting?) async -> (String, String?) {
         let result: (String, String?)? = await withLimit {
             var text = ""
             do {
-                for try await chunk in client.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
+                for try await chunk in client.stream(messages: messages, thinking: thinking) {
                     text += chunk
                 }
                 return (text, nil)
