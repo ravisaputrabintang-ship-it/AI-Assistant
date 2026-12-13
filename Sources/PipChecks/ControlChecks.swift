@@ -105,6 +105,15 @@ enum ControlChecks {
             expect(ControlPrompt.systemPrompt.contains("{\"action\":\"click\",\"point_2d\":[y,x],\"target\":\"<what you click, 2-5 words>\"}"), "click form has the target")
             expect(ControlPrompt.systemPrompt.contains("Always name the click target in \"target\", like \"Share button\" or \"cell B2\"."), "target line")
             expect(ControlPrompt.systemPrompt.contains("y from the top edge and x from the left edge, both normalized to 0–1000"), "order sentence")
+            let sp = ControlPrompt.systemPrompt
+            for line in ["Prefer keys, type and paste; use click only when no key works.",
+                         "In type, \\t presses Tab and \\n presses Return.",
+                         "In a spreadsheet, a cell you type into stays in edit mode until Tab or Return, so end typed cell text with \\t or \\n.",
+                         "To fill several cells, make sure no cell is being edited, select the top-left cell, then paste the header and all rows together in one paste: tab-separated, one row per line."] {
+                expect(sp.split(separator: "\n").contains(Substring(line)), "step prompt line: \(line.prefix(30))")
+            }
+            expect(!sp.contains("\t"), "no real tab in the step prompt")
+            expect(!sp.contains("paste tables as tab-separated rows"), "old prefer line gone")
             let plan = ControlPlan(goal: "Budget", steps: ["Click A1", "Paste table"])
             let m = ControlPrompt.messages(plan: plan, done: [], approvedReason: nil, screenshotBase64: "AAA", languageName: "Indonesian")
             expectEqual(m.count, 2, "system + user")
@@ -354,7 +363,7 @@ enum ControlChecks {
             let base = PromptBuilder.systemPrompt(languageName: "English")
             expectEqual(PromptBuilder.systemPrompt(languageName: "English", canAct: false, canPaste: false), base, "unchanged when off")
             let act = PromptBuilder.systemPrompt(languageName: "English", canAct: true)
-            expect(act.hasPrefix(base + " If the user asks you to do something on their screen") && act.contains("PLAN {\"goal\""), "act sentence")
+            expect(act.hasPrefix(base + " If the user asks you to do something on their screen") && act.contains("PLAN {\"goal\"") && act.hasSuffix("For a table in a spreadsheet, plan one paste of the whole table, header included."), "act sentence")
             let paste = PromptBuilder.systemPrompt(languageName: "English", canPaste: true)
             expect(paste.hasSuffix("PASTE {\"text\":\"...\"} where table columns are separated by \\t and rows by \\n."), "paste sentence")
         }

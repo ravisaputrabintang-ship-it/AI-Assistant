@@ -13,7 +13,8 @@ public enum PromptBuilder {
     static let act = "If the user asks you to do something on their screen for them (type, fill in, make, add or change "
         + "something), don't explain how: reply with one short sentence and end with one line: "
         + "PLAN {\"goal\":\"...\",\"steps\":[\"...\",\"...\"]} with 3 to 10 short steps in the user's language. "
-        + "Pip shows the plan and does it only after the user agrees."
+        + "Pip shows the plan and does it only after the user agrees. "
+        + "For a table in a spreadsheet, plan one paste of the whole table, header included."
     static let paste = "If the user asks you to put a table or text into their app, write it and end with one line: "
         + "PASTE {\"text\":\"...\"} where table columns are separated by \\t and rows by \\n."
 
