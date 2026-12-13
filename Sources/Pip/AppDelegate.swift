@@ -484,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if shot != nil {
                 // Online, Gemini answers the yes/no question: the local model is unloaded then.
                 let (needed, how, ms) = online
-                    ? await ScreenRouterClient.needsScreen(question: t.text, via: "gemini",
+                    ? await ScreenRouterClient.needsScreen(question: t.text, via: "gemini", doRequests: true,
                                                            ask: Self.askGemini(self?.geminiClient()))
                     : await ScreenRouterClient.needsScreen(client: client, model: model, question: t.text)
                 PipLog.info("route screen=\(needed ? "yes" : "no") by=\(how) \(ms)ms")

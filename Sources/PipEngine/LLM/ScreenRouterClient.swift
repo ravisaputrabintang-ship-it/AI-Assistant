@@ -18,7 +18,8 @@ public enum ScreenRouterClient {
 
     /// The same decision with the yes/no question sent by `ask` (Gemini while online, when the local model
     /// is unloaded). `via` names the asker in the log: "<via>", "<via>-unclear(…)" or "<via>-failed".
-    public static func needsScreen(question: String, via: String,
+    /// `doRequests` (online only): a "do this on my screen" request needs the screenshot without asking.
+    public static func needsScreen(question: String, via: String, doRequests: Bool = false,
                                    ask: @Sendable ([ChatMessage]) async throws -> String) async -> (Bool, String, Int) {
         let started = ContinuousClock.now
         func ms() -> Int {
@@ -26,7 +27,7 @@ public enum ScreenRouterClient {
             return Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
         }
         if ScreenRouter.obviouslyAboutScreen(question) { return (true, "keyword", ms()) }
-        if ActionIntent.looksLikeDoRequest(question) { return (true, "do-request", ms()) }
+        if doRequests && ActionIntent.looksLikeDoRequest(question) { return (true, "do-request", ms()) }
         if !ScreenRouter.mightBeAboutScreen(question) { return (false, "no-pointing-words", ms()) }
         let reply: String
         do {

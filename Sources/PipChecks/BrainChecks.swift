@@ -146,12 +146,16 @@ enum BrainChecks {
             expectEqual(failed.0, true, "routerViaFailedSendsScreen")
             expectEqual(failed.1, "gemini-failed", "routerViaFailedLabel")
             let doIt = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "fill this sheet with a budget", via: "gemini") { _ in
+                await ScreenRouterClient.needsScreen(question: "fill this sheet with a budget", via: "gemini", doRequests: true) { _ in
                     throw GeminiError.noKey   // must not be asked
                 }
             }
             expectEqual(doIt.0, true, "routerViaDoRequestNeedsScreen")
             expectEqual(doIt.1, "do-request", "routerViaDoRequestLabel")
+            let local = try! runBlocking {
+                await ScreenRouterClient.needsScreen(question: "fill this sheet with a budget", via: "model") { _ in "no" }
+            }
+            expect(local.1 != "do-request", "routerLocalNeverDoRequest")
         }
 
         Harness.run("AnswerFallback") {
