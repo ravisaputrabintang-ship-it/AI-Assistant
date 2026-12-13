@@ -110,6 +110,32 @@ enum ControlChecks {
             expect(!AnswerText.isMachineLine("PLANNING ahead") && !AnswerText.isMachineLine("PASTEL colours"), "words that start with the marker")
         }
 
+        Harness.run("ControlRun") {
+            let ok = ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: nil)
+            var run = ControlRun()
+            let bold = ControlAction.keys(KeyCombo.parse("cmd+b")!)
+            expectEqual(run.check(bold, facts: ok), .perform, "plain shortcut")
+            expectEqual(run.check(.keys(KeyCombo.parse("cmd+q")!), facts: ok), .askUser("This shortcut can close or delete things: cmd+q"), "risky shortcut")
+            expectEqual(run.check(.type("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field")
+            expectEqual(run.check(.paste("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field paste")
+            expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Send")), .askUser("This looks like a \"Send\" button."), "risky label")
+            expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Sender name")), .perform, "whole words only")
+            expect(ControlRules.isRiskyLabel("Hapus baris") && ControlRules.isRiskyLabel("送信する") && !ControlRules.isRiskyLabel("Bold"), "languages")
+            expect(ControlRules.isRiskyLabel("Sign out") && ControlRules.isRiskyLabel("SEND now") && ControlRules.isRiskyLabel("Delete"), "phrases and case")
+            expectEqual(run.check(bold, facts: ControlFacts(frontmostIsTarget: false, focusedIsSecure: false, labelAtClick: nil)), .askUser("Another app is in front."), "other app")
+            run.recordPerformed(bold); run.recordPerformed(bold)
+            expectEqual(run.check(bold, facts: ok), .askUser("I'm repeating the same step."), "third repeat")
+            var mixed = ControlRun()
+            mixed.recordPerformed(.type("a")); mixed.recordPerformed(bold)
+            expectEqual(mixed.check(bold, facts: ok), .perform, "only one of the last two matches")
+            var full = ControlRun(); for i in 0..<25 { full.recordPerformed(.type("\(i)")) }
+            expectEqual(full.check(.type("z"), facts: ok), .stop("I reached 25 actions and stopped."), "cap")
+            var stopped = ControlRun(); stopped.stop()
+            expectEqual(stopped.check(.done("x"), facts: ok), .stop("stopped"), "stop wins over everything")
+            expectEqual(ControlRun().check(.done("Made the table."), facts: ok), .finish("Made the table."), "done")
+            expectEqual(ControlRun().check(.ask("Which sheet?"), facts: ok), .askUser("Which sheet?"), "ask")
+        }
+
         Harness.run("PromptBuilderControl") {
             let base = PromptBuilder.systemPrompt(languageName: "English")
             expectEqual(PromptBuilder.systemPrompt(languageName: "English", canAct: false, canPaste: false), base, "unchanged when off")
