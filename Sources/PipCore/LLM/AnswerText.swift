@@ -29,6 +29,31 @@ public enum AnswerText {
         return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 
+    /// A line for the program, not the user: `POINT ...`, or `PLAN` / `PASTE` followed by a space or `{`.
+    public static func isMachineLine(_ line: Substring) -> Bool {
+        let t = line.drop(while: \.isWhitespace)
+        return t.hasPrefix("POINT") || isPlanOrPasteLine(t)
+    }
+
+    static func isPlanOrPasteLine(_ line: Substring) -> Bool {
+        let t = line.drop(while: \.isWhitespace)
+        for marker in ["PLAN", "PASTE"] where t.hasPrefix(marker) {
+            if let next = t.dropFirst(marker.count).first, next == " " || next == "{" { return true }
+        }
+        return false
+    }
+
+    /// What the user reads and the history keeps: the lines before the first PLAN/PASTE line, POINT lines dropped.
+    public static func visible(_ reply: String) -> String {
+        var kept: [Substring] = []
+        for line in reply.split(separator: "\n", omittingEmptySubsequences: false) {
+            if isPlanOrPasteLine(line) { break }
+            if line.drop(while: \.isWhitespace).hasPrefix("POINT") { continue }
+            kept.append(line)
+        }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// "## Title" → "Title" (one to six # followed by a space, as markdown defines a heading).
     private static func dropHeading(_ line: Substring) -> Substring {
         let hashes = line.prefix { $0 == "#" }.count

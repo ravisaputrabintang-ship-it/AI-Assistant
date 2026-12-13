@@ -1,6 +1,7 @@
 /// Cuts a streamed reply into sentences, so speech can start before the reply is finished.
 /// Ends a sentence at ! ? … 。 ！ ？ or a newline, and at "." only when whitespace follows
-/// (so "3.5" stays whole). A `POINT {...}` line is for the pointer and is never returned.
+/// (so "3.5" stays whole). A `POINT {...}` line is for the pointer and is never returned; a
+/// `PLAN {...}` or `PASTE {...}` line and everything after it is for the control flow and is never returned.
 /// The first piece of a reply may also end at a clause mark (, ; : — before whitespace, or 、，)
 /// once it is long enough to sound natural, so speech starts sooner.
 public struct SentenceSplitter: Sendable {
@@ -8,6 +9,8 @@ public struct SentenceSplitter: Sendable {
     private var start = 0
     private var pos = 0
     private var firstDone = false
+    /// Set once a PLAN/PASTE line begins: it and everything after it is never returned.
+    private var swallowed = false
 
     static let terminators: Set<Character> = ["!", "?", "…", "。", "！", "？"]
     static let clauseMarks: Set<Character> = [",", ";", ":", "—", "–"]
@@ -19,9 +22,15 @@ public struct SentenceSplitter: Sendable {
     public init() {}
 
     public mutating func consume(_ t: String) -> [String] {
+        if swallowed { return [] }
         chars.append(contentsOf: t)
         var out: [String] = []
         while pos < chars.count {
+            if AnswerText.isPlanOrPasteLine(Substring(String(chars[start...pos]))) {
+                swallowed = true
+                chars = []; start = 0; pos = 0
+                return out
+            }
             let c = chars[pos]
             let pointish = Self.looksLikePoint(chars[start..<pos])
             if c == "\n" {
@@ -59,7 +68,8 @@ public struct SentenceSplitter: Sendable {
     }
 
     public mutating func finish() -> String? {
-        defer { chars = []; start = 0; pos = 0; firstDone = false }
+        defer { chars = []; start = 0; pos = 0; firstDone = false; swallowed = false }
+        if swallowed { return nil }
         return Self.clean(chars[start...])
     }
 
@@ -80,11 +90,13 @@ public struct SentenceSplitter: Sendable {
         return s
     }
 
-    /// True while the current segment is (or could still become) a POINT line.
+    /// True while the current segment is (or could still become) a POINT, PLAN or PASTE line.
     private static func looksLikePoint(_ slice: ArraySlice<Character>) -> Bool {
         let s = String(slice).trimmingLeadingWhitespace()
         guard !s.isEmpty else { return false }
-        return s.hasPrefix("POINT") || "POINT".hasPrefix(s)
+        if s.hasPrefix("POINT") || "POINT".hasPrefix(s) { return true }
+        for marker in ["PLAN", "PASTE"] where marker.hasPrefix(s) { return true }
+        return AnswerText.isPlanOrPasteLine(Substring(s))
     }
 }
 

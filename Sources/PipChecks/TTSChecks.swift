@@ -47,6 +47,19 @@ enum TTSChecks {
             let point = split(["It's top right.\nPOINT {\"point_2d\":[900,40],\"label\":\"Wi-Fi\"}\n"])
             expectEqual(point.0, ["It's top right."], "splitSkipsPointLine")
             expectEqual(point.1, nil, "splitSkipsPointLine rest")
+
+            // PLAN / PASTE lines are for the control flow, never spoken (even when streamed in pieces).
+            let plan = split(["Sure, I'll do it.\nPL", "AN {\"goal\":\"Budget. Now\",\"steps\":[\"a. b\",", "\"c\"]}\n"])
+            expectEqual(plan.0, ["Sure, I'll do it."], "splitSkipsPlanLine")
+            expectEqual(plan.1, nil, "splitSkipsPlanLine rest")
+            let paste = split(["Here.\nPASTE {\"text\":\"a\tb\n", "1\t2\"}"])
+            expectEqual(paste.0, ["Here."], "splitSkipsPasteLine")
+            expectEqual(paste.1, nil, "splitSkipsPasteLine rest")
+            expect(!(paste.0 + [paste.1 ?? ""]).contains { $0.contains("1\t2") }, "splitNeverYieldsPasteText")
+            let mid = split(["Look.\nPOINT {\"point_2d\":[1,2]}\nThen this.\n"])
+            expectEqual(mid.0, ["Look.", "Then this."], "splitPointInMiddleKeepsLater")
+            let word = split(["PLANNING is fun. ", "Yes."])
+            expectEqual(word.0 + [word.1 ?? ""], ["PLANNING is fun.", "Yes."], "splitPlanWordKept")
         }
 
         Harness.run("AnswerText") {

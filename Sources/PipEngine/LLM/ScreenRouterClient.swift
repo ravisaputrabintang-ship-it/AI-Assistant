@@ -26,6 +26,7 @@ public enum ScreenRouterClient {
             return Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
         }
         if ScreenRouter.obviouslyAboutScreen(question) { return (true, "keyword", ms()) }
+        if ActionIntent.looksLikeDoRequest(question) { return (true, "do-request", ms()) }
         if !ScreenRouter.mightBeAboutScreen(question) { return (false, "no-pointing-words", ms()) }
         let reply: String
         do {

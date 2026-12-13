@@ -17,5 +17,106 @@ enum ControlChecks {
             expectEqual(ControlPoint.screenPoint((250, 750), order: .yx, displayBounds: square), CGPoint(x: 750, y: 250), "yx swaps")
             expectEqual(ControlPoint.imagePoint((1000, 1000), order: .xy, imageSize: CGSize(width: 1024, height: 640)), CGPoint(x: 1024, y: 640), "image corner")
         }
+
+        Harness.run("KeyCombo") {
+            expectEqual(KeyCombo.parse("Cmd+B"), KeyCombo(key: "b", modifiers: [.cmd]), "cmd+b")
+            expectEqual(KeyCombo.parse("command+shift+v"), KeyCombo(key: "v", modifiers: [.cmd, .shift]), "aliases")
+            expectEqual(KeyCombo.parse("enter"), KeyCombo(key: "return", modifiers: []), "enter→return")
+            expectEqual(KeyCombo.parse("⌘+⌥+esc"), KeyCombo(key: "escape", modifiers: [.cmd, .option]), "symbol aliases")
+            expectEqual(KeyCombo.parse("backspace"), KeyCombo(key: "delete", modifiers: []), "backspace→delete")
+            expect(KeyCombo.parse("cmd+banana") == nil && KeyCombo.parse("cmd+a+b") == nil && KeyCombo.parse("cmd") == nil, "bad combos")
+            expect(KeyCombo.parse("") == nil, "empty")
+            expectEqual(KeyCombo.parse("shift+cmd+q")!.description, "cmd+shift+q", "description order")
+            expectEqual(KeyCombo.parse("ctrl+option+cmd+shift+f5")!.description, "cmd+ctrl+option+shift+f5", "all modifiers")
+        }
+
+        Harness.run("ControlProtocol") {
+            let plan = ControlProtocol.plan(fromReply: "Sure.\nPLAN {\"goal\":\"Budget\",\"steps\":[\"Click A1\",\"Paste table\"]}")
+            expectEqual(plan, ControlPlan(goal: "Budget", steps: ["Click A1", "Paste table"]), "plan line")
+            expect(ControlProtocol.plan(fromReply: "PLAN {\"goal\":\"x\",\"steps\":[]}") == nil, "no steps → nil")
+            expect(ControlProtocol.plan(fromReply: "PLAN {\"goal\":\"\",\"steps\":[\"a\"]}") == nil, "empty goal → nil")
+            expect(ControlProtocol.plan(fromReply: "PLAN {\"goal\":\"x\",\"steps\":[\"a\",\"\"]}") == nil, "empty step → nil")
+            let eleven = (1...11).map { "\"s\($0)\"" }.joined(separator: ",")
+            expect(ControlProtocol.plan(fromReply: "PLAN {\"goal\":\"x\",\"steps\":[\(eleven)]}") == nil, "11 steps → nil")
+            expect(ControlProtocol.plan(fromReply: "No plan here") == nil, "no plan line")
+            expectEqual(ControlProtocol.paste(fromReply: "Here.\nPASTE {\"text\":\"a\\tb\\n1\\t2\"}"), "a\tb\n1\t2", "paste line")
+            expect(ControlProtocol.paste(fromReply: "PASTE {\"text\":\"\"}") == nil, "empty paste")
+
+            // The local model often writes raw newlines and tabs inside the JSON string.
+            let raw = "Here.\nPASTE {\"text\":\"a\tb\n1\t2\"}"
+            expectEqual(ControlProtocol.paste(fromReply: raw), "a\tb\n1\t2", "paste with raw tab/newline")
+            let rawPlan = "Ok.\nPLAN {\"goal\":\"Make\nit\",\"steps\":[\"One\",\"Two\"]}"
+            expectEqual(ControlProtocol.plan(fromReply: rawPlan), ControlPlan(goal: "Make\nit", steps: ["One", "Two"]), "plan with raw newline")
+            expectEqual(AnswerText.visible(raw), "Here.", "visible stops at PASTE")
+            expectEqual(AnswerText.visible("Hi.\nPOINT {\"point_2d\":[1,2]}\nAnd more."), "Hi.\nAnd more.", "visible drops POINT only")
+
+            expectEqual(ControlProtocol.action(fromReply: "```json\n{\"action\":\"keys\",\"keys\":\"cmd+b\"}\n```"), .keys(KeyCombo(key: "b", modifiers: [.cmd])), "fenced")
+            expectEqual(ControlProtocol.action(fromReply: "Next: {\"action\":\"click\",\"point_2d\":[120,40]} ok"), .click(120, 40), "prose around")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"click\",\"point_2d\":[1200,40]}") == nil, "out of range")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"click\",\"point_2d\":[1,2,3]}") == nil, "three numbers")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"type\",\"text\":\"\"}") == nil, "empty text")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"type\",\"text\":\"hi\"}"), .type("hi"), "type")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"paste\",\"text\":\"a\tb\n1\t2\"}"), .paste("a\tb\n1\t2"), "paste with raw tab/newline")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"scroll\",\"direction\":\"down\",\"amount\":50}"), .scroll(.down, 10), "clamped")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"scroll\",\"direction\":\"up\"}"), .scroll(.up, 3), "default amount")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"done\",\"summary\":\"All set\"}"), .done("All set"), "done")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"done\"}"), .done(""), "done without summary")
+            expectEqual(ControlProtocol.action(fromReply: "{\"action\":\"ask\",\"reason\":\"Send it?\"}"), .ask("Send it?"), "ask")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"ask\",\"reason\":\"\"}") == nil, "ask needs reason")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"keys\",\"keys\":\"cmd+banana\"}") == nil, "bad keys")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"explode\"}") == nil, "unknown action")
+            expect(ControlProtocol.action(fromReply: "I think you should click it") == nil, "no JSON")
+            expect(ControlProtocol.action(fromReply: "{\"action\":\"type\",\"text\":\"a}b\"}") == .type("a}b"), "brace inside string")
+
+            expectEqual(ControlAction.type("secret words").logDescription, "type len=12", "no text in logs")
+            expectEqual(ControlAction.paste("abc").logDescription, "paste len=3", "paste log")
+            expectEqual(ControlAction.keys(KeyCombo(key: "b", modifiers: [.cmd])).logDescription, "keys cmd+b", "keys log")
+            expectEqual(ControlAction.click(120, 40.5).logDescription, "click 120,40.5", "click log")
+            expectEqual(ControlAction.scroll(.down, 3).logDescription, "scroll down 3", "scroll log")
+            expectEqual(ControlAction.done("secret").logDescription, "done", "done log")
+            expectEqual(ControlAction.ask("secret").logDescription, "ask", "ask log")
+            expect(ControlAction.type(String(repeating: "x", count: 200)).promptDescription.count < 120, "prompt text cut")
+        }
+
+        Harness.run("TypingChunks") {
+            expectEqual(ControlText.typingChunks("Month\tIncome\r\nJan"),
+                        [.text("Month"), .key("tab"), .text("Income"), .key("return"), .text("Jan")], "tabs and returns")
+            expectEqual(ControlText.typingChunks("a\n\nb"), [.text("a"), .key("return"), .key("return"), .text("b")], "double newline")
+            expectEqual(ControlText.typingChunks(""), [], "empty")
+        }
+
+        Harness.run("ControlPrompt") {
+            expect(ControlPrompt.systemPrompt.contains("{\"action\":\"click\",\"point_2d\":[y,x]}"), "click form y first")
+            expect(ControlPrompt.systemPrompt.contains("y from the top edge and x from the left edge, both normalized to 0–1000"), "order sentence")
+            let plan = ControlPlan(goal: "Budget", steps: ["Click A1", "Paste table"])
+            let m = ControlPrompt.messages(plan: plan, done: [], approvedReason: nil, screenshotBase64: "AAA", languageName: "Indonesian")
+            expectEqual(m.count, 2, "system + user")
+            expectEqual(m[1].images ?? [], ["AAA"], "screenshot attached")
+            expect(m[1].content.contains("1. Click A1") && m[1].content.contains("Nothing yet."), "numbered steps, nothing yet")
+            let m2 = ControlPrompt.messages(plan: plan, done: ["keys cmd+b"], approvedReason: "Send it?", screenshotBase64: "AAA", languageName: "English")
+            expect(m2[1].content.contains("Done so far:") && m2[1].content.contains("keys cmd+b") && m2[1].content.contains("The user approved: Send it?"), "done and approved")
+        }
+
+        Harness.run("ActionIntent") {
+            expect(ActionIntent.looksLikeDoRequest("make a monthly budget template in this sheet"), "en do")
+            expect(ActionIntent.looksLikeDoRequest("Buatkan template anggaran bulanan di sheet ini"), "id do")
+            expect(!ActionIntent.looksLikeDoRequest("write me a poem about rain"), "no place word")
+            expect(!ActionIntent.looksLikeDoRequest("what is in this sheet?"), "no verb")
+        }
+
+        Harness.run("MachineLines") {
+            expect(AnswerText.isMachineLine("PLAN {}") && AnswerText.isMachineLine("  PASTE {}") && !AnswerText.isMachineLine("Plan your day"), "machine lines")
+            expect(AnswerText.isMachineLine("POINT {}") && AnswerText.isMachineLine("PLAN{\"a\":1}"), "point and brace")
+            expect(!AnswerText.isMachineLine("PLANNING ahead") && !AnswerText.isMachineLine("PASTEL colours"), "words that start with the marker")
+        }
+
+        Harness.run("PromptBuilderControl") {
+            let base = PromptBuilder.systemPrompt(languageName: "English")
+            expectEqual(PromptBuilder.systemPrompt(languageName: "English", canAct: false, canPaste: false), base, "unchanged when off")
+            let act = PromptBuilder.systemPrompt(languageName: "English", canAct: true)
+            expect(act.hasPrefix(base + " If the user asks you to do something on their screen") && act.contains("PLAN {\"goal\""), "act sentence")
+            let paste = PromptBuilder.systemPrompt(languageName: "English", canPaste: true)
+            expect(paste.hasSuffix("PASTE {\"text\":\"...\"} where table columns are separated by \\t and rows by \\n."), "paste sentence")
+        }
     }
 }

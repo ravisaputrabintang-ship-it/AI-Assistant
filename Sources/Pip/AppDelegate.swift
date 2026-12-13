@@ -697,12 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !clean.isEmpty { speaker.enqueue(clean, languageCode: languageCode) }
     }
 
-    static func visibleText(_ reply: String) -> String {
-        reply.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("POINT") }
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    static func visibleText(_ reply: String) -> String { AnswerText.visible(reply) }
 
     private func startRecording() {
         let started = ContinuousClock.now
