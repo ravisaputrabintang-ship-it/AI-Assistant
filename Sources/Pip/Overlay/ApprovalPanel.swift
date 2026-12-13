@@ -96,6 +96,10 @@ final class ApprovalPanelController {
     private var panel: ApprovalNSPanel?
     private var completion: ((Bool) -> Void)?
     private var timeoutWork: DispatchWorkItem?
+    /// Esc anywhere while the panel is up counts as Cancel. The panel never becomes key, so its own
+    /// keyDown never sees Esc; a global monitor does (it needs Accessibility; without it Esc is simply
+    /// not seen and Cancel, the timeout or the hotkey still close the panel).
+    private var escMonitors: [Any] = []
 
     var isShowing: Bool { panel != nil }
 
@@ -129,6 +133,7 @@ final class ApprovalPanelController {
         panel.setFrameOrigin(Self.origin(for: size))
         self.panel = panel
         panel.orderFrontRegardless()
+        watchEscape()
 
         let work = DispatchWorkItem { [weak self] in self?.finish(false) }
         timeoutWork = work
@@ -138,9 +143,24 @@ final class ApprovalPanelController {
     /// Closes the panel; counts as "No" if it was still waiting.
     func close() { finish(false) }
 
+    private func watchEscape() {
+        let handle: (NSEvent) -> Void = { [weak self] event in
+            if event.keyCode == 53 { self?.finish(false) }
+        }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in
+            MainActor.assumeIsolated { handle(event) }
+        }) { escMonitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
+            MainActor.assumeIsolated { handle(event) }
+            return event
+        }) { escMonitors.append(m) }
+    }
+
     private func finish(_ answer: Bool) {
         timeoutWork?.cancel()
         timeoutWork = nil
+        for m in escMonitors { NSEvent.removeMonitor(m) }
+        escMonitors = []
         panel?.orderOut(nil)
         panel = nil
         guard let done = completion else { return }

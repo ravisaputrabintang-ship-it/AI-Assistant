@@ -39,6 +39,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Session memory (the last few turns, text only); New Chat or 10 idle minutes clear it.
     private var history = ChatHistory()
 
+    // MARK: Control (doing a plan on screen)
+
+    /// The app in front when the hotkey went down (never Pip): where a plan for that question acts.
+    private var questionTarget: NSRunningApplication?
+    /// The run in progress, nil when none.
+    private var controlSession: ControlSession?
+    /// When the last run ended: a hotkey press that the stop watcher already took as "the user acted"
+    /// arrives here just after, and must not start listening.
+    private var controlEndedAt: ContinuousClock.Instant?
+    /// The plan panel, and a run's "Pip needs your OK" panel.
+    private let controlPanel = ApprovalPanelController()
+    private let macController = MacController()
+    private let stopWatcher = StopWatcher()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = self.settings
         PipLog.debugEnabled = { settings.debugMode }
@@ -86,8 +100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Watches the network path only (sends nothing); each question's brain choice reads it. Its first
         // report (at once) also decides whether the local model is loaded at launch.
-        network.start { up in
-            Task { @MainActor [weak self] in self?.syncLocalModel(up ? "network up" : "network down") }
+        network.start { [weak self] up in
+            Task { @MainActor [weak self] in
+                if !up { self?.controlSession?.stop("offline") }   // no local fallback during a run
+                self?.syncLocalModel(up ? "network up" : "network down")
+            }
         }
         setUpStatusItem()
         hotkey = HotkeyManager(
@@ -107,7 +124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             PipLog.info("latency release→first_audio=\(Self.ms(ContinuousClock.now - t))ms")
         }
         speaker.onFinished = { [weak self] in
-            guard let self, self.answerTask == nil, !self.isRecording else { return }
+            guard let self, self.answerTask == nil, !self.isRecording,
+                  self.controlSession?.isRunning != true else { return }   // keep the working bubble
             self.overlay.show(self.lastAnswerPhase ?? .message(""), hideAfter: 4)
         }
         let recorder = self.recorder
@@ -149,6 +167,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func hotkeyDown() {
+        // During a run the hotkey only stops it; the next press works as usual.
+        if let session = controlSession, session.isRunning {
+            PipLog.info("hotkey down: stopping the control run")
+            session.stop("hotkey")
+            return
+        }
+        if let ended = controlEndedAt, ContinuousClock.now - ended < .milliseconds(500) {
+            PipLog.info("hotkey down: just stopped the control run, not listening")
+            return
+        }
+        if controlPanel.isShowing {
+            PipLog.info("hotkey down: plan cancelled")
+            controlPanel.close()
+        }
+        // Never Pip itself, and never an app from an earlier question.
+        let front = NSWorkspace.shared.frontmostApplication
+        questionTarget = front?.processIdentifier == getpid() ? nil : front
         pressedAt = .now
         setIcon(active: true)
         PipLog.info("hotkey down")
@@ -504,6 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let online = brain == .online
         let streamed = StreamedAnswer(heard: t.text, language: language, languageCode: t.language,
                                       historyTurns: past.count / 2, isOnline: online)
+        streamed.target = questionTarget
         currentAnswer = streamed
 
         answerTask = Task { @MainActor [weak self] in
@@ -534,14 +570,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 PipLog.info("latency release→ready_to_ask=\(Self.ms(ContinuousClock.now - r))ms screen=\(shot != nil ? "yes" : "no")")
             }
             if unclear { PipLog.info("question heard unclearly; the model is told it may be misheard") }
+            // Only an online answer that saw the screen may propose a plan; the local model is never told it can act.
+            let canAct = online && shot != nil
+            streamed.hadScreenshot = shot != nil
             let messages = PromptBuilder.messages(history: past, userText: t.text, languageName: language,
-                                                  imageBase64: shot?.base64, placement: .afterImage, unclear: unclear)
+                                                  imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
+                                                  canAct: canAct)
             guard let self, !Task.isCancelled else { return }   // stopped while routing: send nothing
             if online {
                 let fallBack = await self.answerOnline(messages, into: streamed)
                 guard fallBack else { return }
             }
-            await self.answerLocally(messages, model: model, into: streamed)
+            let localMessages = canAct
+                ? PromptBuilder.messages(history: past, userText: t.text, languageName: language,
+                                         imageBase64: shot?.base64, placement: .afterImage, unclear: unclear)
+                : messages
+            await self.answerLocally(localMessages, model: model, into: streamed)
         }
     }
 
@@ -698,6 +742,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         answerTask = nil
         updateStatusLine(state: speaker.isSpeaking ? "speaking" : "idle")
         if !speaker.isSpeaking { overlay.show(lastAnswerPhase ?? .message(""), hideAfter: 8) }
+        offerPlan(streamed)
+    }
+
+    // MARK: Control
+
+    /// An online answer that saw the screen and ended with a valid PLAN line: Pip speaks the steps and
+    /// shows the plan panel. Nothing happens on screen before Do it.
+    private func offerPlan(_ streamed: StreamedAnswer) {
+        guard streamed.isOnline, streamed.hadScreenshot, !streamed.looped,
+              let plan = ControlProtocol.plan(fromReply: streamed.reply),
+              let target = streamed.target, !target.isTerminated else { return }
+        PipLog.info("plan offered steps=\(plan.steps.count)")
+        let lines = ControlTurn.planLines(plan.steps)
+        for line in lines { speak(line, languageCode: streamed.languageCode) }
+        showPlanPanel(plan, lines: lines, streamed: streamed, target: target)
+    }
+
+    private func showPlanPanel(_ plan: ControlPlan, lines: [String], streamed: StreamedAnswer, target: NSRunningApplication) {
+        controlPanel.show(title: ControlText.clip(plan.goal), lines: lines,
+                          note: "Pip will look at your screen and type/click for you. Esc stops it.",
+                          numbered: false) { [weak self] approved in
+            self?.planAnswered(approved, plan: plan, lines: lines, streamed: streamed, target: target)
+        }
+    }
+
+    private func planAnswered(_ approved: Bool, plan: ControlPlan, lines: [String], streamed: StreamedAnswer,
+                              target: NSRunningApplication) {
+        guard approved else {
+            PipLog.info("plan declined")
+            return
+        }
+        // Accessibility is asked for on the first Do it, never at launch.
+        guard Permissions.accessibilityGranted() else {
+            PipLog.info("plan: asking for Accessibility")
+            Permissions.requestAccessibility()
+            if let url = Permissions.accessibilitySettingsURL { NSWorkspace.shared.open(url) }
+            let message = "Allow Pip in System Settings → Privacy & Security → Accessibility, then click Do it."
+            overlay.show(.message(message), hideAfter: 10)
+            speak(message, languageCode: "en")
+            showPlanPanel(plan, lines: lines, streamed: streamed, target: target)
+            return
+        }
+        guard chooseBrain() == .online else {
+            PipLog.info("plan: not online, not starting")
+            let message = "Pip needs the internet to do this."
+            overlay.show(.message(message), hideAfter: 8)
+            speak(message, languageCode: "en")
+            return
+        }
+        guard !target.isTerminated else { return }
+        speaker.stop()   // the plan was read out; the run speaks only questions and the end
+        let languageCode = streamed.languageCode
+        let heard = streamed.heard
+        let settings = self.settings
+        let session = ControlSession(
+            plan: plan, languageName: streamed.language, target: target, gemini: geminiClient(),
+            controller: macController, watcher: stopWatcher, overlay: overlay, panel: controlPanel,
+            bundleID: Bundle.main.bundleIdentifier ?? "local.pip.Pip",
+            debugDir: { settings.debugMode ? AppPaths.debugDir() : nil },
+            speak: { [weak self] text in self?.speak(text, languageCode: languageCode) },
+            onEnd: { [weak self] message in self?.controlEnded(message, heard: heard, languageCode: languageCode) })
+        controlSession = session
+        updateStatusLine(state: "doing the plan")
+        session.start()
+    }
+
+    /// Shows and speaks how the run ended, and remembers it in the chat history.
+    private func controlEnded(_ message: String, heard: String, languageCode: String) {
+        controlSession = nil
+        controlEndedAt = .now
+        lastAnswerPhase = .message(message)
+        overlay.show(.message(message), hideAfter: 8)
+        speak(message, languageCode: languageCode)
+        history.record(user: heard, assistant: "I did this on your screen: \(message)")
+        updateStatusLine(state: "idle")
     }
 
     /// A screen question while Screen Recording is off: says how to turn it on and opens that
@@ -846,6 +965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func turnInternetOff() {
         settings.allowInternet = false
         PipLog.info("allow internet off")
+        controlSession?.stop("internet off")
         if currentAnswer?.isOnline == true, answerTask != nil || speaker.isSpeaking {
             interruptAnswer()
             updateStatusLine(state: "idle")
@@ -902,6 +1022,10 @@ private final class StreamedAnswer {
     var looped = false
     /// Set by the first-text timer just before it stops the Gemini request.
     var timedOut = false
+    /// A screenshot went with the question (a plan is offered only then).
+    var hadScreenshot = false
+    /// The app in front when the question was asked: where a plan acts.
+    var target: NSRunningApplication?
 
     init(heard: String, language: String, languageCode: String, historyTurns: Int, isOnline: Bool) {
         self.heard = heard

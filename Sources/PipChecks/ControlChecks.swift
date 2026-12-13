@@ -178,6 +178,65 @@ enum ControlChecks {
             pb.releaseGlobally()
         }
 
+        Harness.run("ControlTurn") {
+            // Plan panel: numbered, capped at 8 with "+N more", each line clipped.
+            let three = ControlTurn.planLines(["Click A1", "Type the header", "Make it bold"])
+            expectEqual(three, ["1. Click A1", "2. Type the header", "3. Make it bold"], "numbered plan lines")
+            let ten = ControlTurn.planLines((1...10).map { "Step \($0)" })
+            expectEqual(ten.count, 9, "8 steps + more line")
+            expectEqual(ten[7], "8. Step 8", "eighth step shown")
+            expectEqual(ten[8], "+2 more", "rest counted")
+            expectEqual(ControlTurn.planLines((1...8).map { "s\($0)" }).count, 8, "exactly 8: no more line")
+            let longStep = ControlTurn.planLines([String(repeating: "w", count: 300) + "\nsecond line"])[0]
+            expect(longStep.count <= 124 && longStep.hasSuffix("…") && !longStep.contains("\n"), "step clipped")
+
+            // Asks: a Pip check shows the reason and the next action; a model ask only its reason.
+            let bold = ControlAction.keys(KeyCombo.parse("cmd+q")!)
+            expectEqual(ControlTurn.askLines(reason: "This shortcut can close or delete things: cmd+q", pending: bold),
+                        ["This shortcut can close or delete things: cmd+q", "Next: keys cmd+q"], "check ask lines")
+            expectEqual(ControlTurn.askLines(reason: "Share with Ana?", pending: nil), ["Share with Ana?"], "model ask lines")
+            let pageLabel = "This looks like a \"" + String(repeating: "Send ", count: 60) + "\" button."
+            expect(ControlTurn.askLines(reason: pageLabel, pending: nil)[0].count == 120, "page label clipped")
+            expect(ControlTurn.askLines(reason: "x", pending: .type(String(repeating: "t", count: 300)))[1].count <= 120, "next line clipped")
+
+            // Unparsable reply: the bad reply goes back as the model's turn, then the one-line note.
+            let base = [ChatMessage(role: "system", content: "S"), ChatMessage(role: "user", content: "U", images: ["IMG"])]
+            let retry = ControlTurn.retryMessages(base, badReply: "Sure! I will click.")
+            expectEqual(retry.count, 4, "two messages added")
+            expectEqual(Array(retry.prefix(2)), base, "base kept (with the screenshot)")
+            expectEqual(retry[2], ChatMessage(role: "assistant", content: "Sure! I will click."), "bad reply as assistant")
+            expectEqual(retry[3], ChatMessage(role: "user", content: "Reply with one JSON object only."), "retry note verbatim")
+
+            // Working bubble: step never past the plan's length; label is the plan step at min(performed, last).
+            let steps = ["A", "B", "C"]
+            expect(ControlTurn.working(performed: 0, steps: steps) == (1, "A"), "first turn")
+            expect(ControlTurn.working(performed: 2, steps: steps) == (3, "C"), "third turn")
+            expect(ControlTurn.working(performed: 7, steps: steps) == (3, "C"), "more actions than steps")
+
+            // End messages.
+            for r in ["esc", "user-key", "user-click", "hotkey"] {
+                expectEqual(ControlTurn.stopMessage(reason: r, performed: 4), "Stopped.", "user stop \(r)")
+            }
+            expectEqual(ControlTurn.stopMessage(reason: "cancelled", performed: 2), "Cancelled.", "cancelled")
+            expectEqual(ControlTurn.stopMessage(reason: "gemini-timeout", performed: 3), "Gemini didn't answer, so I stopped after 3 actions.", "gemini error")
+            expectEqual(ControlTurn.stopMessage(reason: "gemini-error:network:-1009", performed: 1), "Gemini didn't answer, so I stopped after 1 action.", "singular")
+            expectEqual(ControlTurn.stopMessage(reason: "quota", performed: 0), "Gemini's free limit was reached, so I stopped after 0 actions.", "quota")
+            expectEqual(ControlTurn.stopMessage(reason: "internet off", performed: 2), "Allow Internet was turned off, so I stopped after 2 actions.", "internet off")
+            expectEqual(ControlTurn.stopMessage(reason: "offline", performed: 5), "The internet connection dropped, so I stopped after 5 actions.", "offline")
+
+            // Which stop reason a Gemini error stands for.
+            expectEqual(ControlTurn.stopReason(for: GeminiError.failure(.quota)), "quota", "quota reason")
+            expectEqual(ControlTurn.stopReason(for: GeminiError.blocked), "internet off", "blocked → internet off")
+            expectEqual(ControlTurn.stopReason(for: GeminiError.failure(.timeout)), "gemini-timeout", "timeout reason")
+            expectEqual(ControlTurn.stopReason(for: GeminiError.noKey), "gemini-no-key", "no key reason")
+            expectEqual(ControlTurn.stopReason(for: URLError(.badURL)), "gemini-unknown", "other error")
+
+            // The model's summary is clipped before it is shown or spoken; an empty one says "Done.".
+            expectEqual(ControlTurn.summary(""), "Done.", "empty summary")
+            expectEqual(ControlTurn.summary("Made the\nheader."), "Made the header.", "summary one line")
+            expect(ControlTurn.summary(String(repeating: "z", count: 500)).count == 200, "summary clipped to 200")
+        }
+
         Harness.run("PromptBuilderControl") {
             let base = PromptBuilder.systemPrompt(languageName: "English")
             expectEqual(PromptBuilder.systemPrompt(languageName: "English", canAct: false, canPaste: false), base, "unchanged when off")
