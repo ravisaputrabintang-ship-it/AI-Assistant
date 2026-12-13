@@ -1,10 +1,12 @@
 import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
 import PipCore
 import PipEngine
 
 /// Manual tool: `open -n build/Pip.app --args --control-probe`.
 /// Logs (lines start with "probe"): whether Accessibility is granted; if so, starts the stop watcher, posts one
-/// marked F19 key to prove Pip ignores its own events, then for 30 s logs every stop reason the watcher reports
+/// marked F19 key to prove Pip ignores its own events, then for 45 s logs every stop reason the watcher reports
 /// (restarting it after each) and every 3 s whether the focused field is secure and the length (never the text)
 /// of the label under the mouse. Then quits. If Accessibility is missing it shows the system prompt once and quits.
 @MainActor
@@ -27,7 +29,8 @@ enum ControlProbe {
             let ok = watcher.start { reason in
                 if testingOwnEvent { ownEventReported = true }
                 PipLog.info("probe stop reason=\(reason)")
-                arm()
+                let again = arm()
+                PipLog.info(again ? "probe rearm=true" : "probe rearm=false secureInput=\(IsSecureEventInputEnabled())")
             }
             if !ok { PipLog.error("probe watcher could not start (secure input on, or monitor failed)") }
             return ok
@@ -44,15 +47,46 @@ enum ControlProbe {
             PipLog.info("probe own-event ignored=n/a (watcher not running)")
         }
 
-        let end = ContinuousClock.now + .seconds(30)
+        let end = ContinuousClock.now + .seconds(45)
         while ContinuousClock.now < end {
             let at = CGEvent(source: nil)?.location ?? .zero
             let secure = controller.focusedElementIsSecure()
             let len = controller.label(at: at)?.count ?? 0
-            PipLog.info("probe secure=\(secure) label=\(len)")
+            let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
+            PipLog.info("probe secure=\(secure) secureInput=\(IsSecureEventInputEnabled()) app=\(app) "
+                        + "role=\(focusedRoles()) label=\(len) mouseRole=\(mouseRole(at: at))")
             try? await Task.sleep(for: .seconds(3))
         }
         watcher.stop()
         PipLog.info("probe done")
+    }
+
+    /// Role strings and error codes only, never values, titles or text.
+    private static func attr(_ el: AXUIElement, _ name: String) -> String {
+        var v: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+        if err == .success { return (v as? String) ?? "-" }
+        return err == .noValue ? "-" : "err\(err.rawValue)"
+    }
+
+    private static func focusedRoles() -> String {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 1.0)
+        var v: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &v)
+        guard err == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() else {
+            return err == .success ? "-/-" : "err\(err.rawValue)"
+        }
+        let el = v as! AXUIElement
+        return "\(attr(el, kAXRoleAttribute as String))/\(attr(el, kAXSubroleAttribute as String))"
+    }
+
+    private static func mouseRole(at p: CGPoint) -> String {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 1.0)
+        var found: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &found)
+        guard err == .success, let found else { return "err\(err.rawValue)" }
+        return attr(found, kAXRoleAttribute as String)
     }
 }
