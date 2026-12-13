@@ -54,7 +54,7 @@ enum ControlChecks {
             expectEqual(AnswerText.visible("Hi.\nPOINT {\"point_2d\":[1,2]}\nAnd more."), "Hi.\nAnd more.", "visible drops POINT only")
 
             expectEqual(ControlProtocol.action(fromReply: "```json\n{\"action\":\"keys\",\"keys\":\"cmd+b\"}\n```"), .keys(KeyCombo(key: "b", modifiers: [.cmd])), "fenced")
-            expectEqual(ControlProtocol.action(fromReply: "Next: {\"action\":\"click\",\"point_2d\":[120,40]} ok"), .click(120, 40), "prose around")
+            expectEqual(ControlProtocol.action(fromReply: "Next: {\"action\":\"click\",\"point_2d\":[120,40]} ok"), .click(120, 40, target: nil), "prose around")
             expect(ControlProtocol.action(fromReply: "{\"action\":\"click\",\"point_2d\":[1200,40]}") == nil, "out of range")
             expect(ControlProtocol.action(fromReply: "{\"action\":\"click\",\"point_2d\":[1,2,3]}") == nil, "three numbers")
             expect(ControlProtocol.action(fromReply: "{\"action\":\"type\",\"text\":\"\"}") == nil, "empty text")
@@ -74,7 +74,19 @@ enum ControlChecks {
             expectEqual(ControlAction.type("secret words").logDescription, "type len=12", "no text in logs")
             expectEqual(ControlAction.paste("abc").logDescription, "paste len=3", "paste log")
             expectEqual(ControlAction.keys(KeyCombo(key: "b", modifiers: [.cmd])).logDescription, "keys cmd+b", "keys log")
-            expectEqual(ControlAction.click(120, 40.5).logDescription, "click 120,40.5", "click log")
+            expectEqual(ControlAction.click(120, 40.5, target: nil).logDescription, "click 120,40.5 target=0", "click log")
+            let clickJSON = { (extra: String) in "{\"action\":\"click\",\"point_2d\":[120,40]\(extra)}" }
+            expectEqual(ControlProtocol.action(fromReply: clickJSON(",\"target\":\"  Share button \"")), .click(120, 40, target: "Share button"), "target trimmed")
+            expectEqual(ControlProtocol.action(fromReply: clickJSON("")), .click(120, 40, target: nil), "target missing")
+            expectEqual(ControlProtocol.action(fromReply: clickJSON(",\"target\":42")), .click(120, 40, target: nil), "target not a string")
+            expectEqual(ControlProtocol.action(fromReply: clickJSON(",\"target\":\"   \"")), .click(120, 40, target: nil), "target blank")
+            expectEqual(ControlProtocol.action(fromReply: clickJSON(",\"target\":\"\(String(repeating: "a", count: 100))\"")),
+                        .click(120, 40, target: String(repeating: "a", count: 80)), "target clipped to 80")
+            let withTarget = ControlAction.click(1, 2, target: "Share secret")
+            expectEqual(withTarget.logDescription, "click 1,2 target=12", "log has the target length")
+            expect(!withTarget.logDescription.contains("Share") && !withTarget.logDescription.contains("secret"), "no target text in logs")
+            expect(withTarget.promptDescription.contains("target \"Share secret\""), "prompt line has the target")
+            expect(!ControlAction.click(1, 2, target: nil).promptDescription.contains("target"), "no target, no mention")
             expectEqual(ControlAction.scroll(.down, 3).logDescription, "scroll down 3", "scroll log")
             expectEqual(ControlAction.done("secret").logDescription, "done", "done log")
             expectEqual(ControlAction.ask("secret").logDescription, "ask", "ask log")
@@ -89,7 +101,9 @@ enum ControlChecks {
         }
 
         Harness.run("ControlPrompt") {
-            expect(ControlPrompt.systemPrompt.contains("{\"action\":\"click\",\"point_2d\":[y,x]}"), "click form y first")
+            expect(ControlPrompt.systemPrompt.contains("{\"action\":\"click\",\"point_2d\":[y,x],"), "click form y first")
+            expect(ControlPrompt.systemPrompt.contains("{\"action\":\"click\",\"point_2d\":[y,x],\"target\":\"<what you click, 2-5 words>\"}"), "click form has the target")
+            expect(ControlPrompt.systemPrompt.contains("Always name the click target in \"target\", like \"Share button\" or \"cell B2\"."), "target line")
             expect(ControlPrompt.systemPrompt.contains("y from the top edge and x from the left edge, both normalized to 0–1000"), "order sentence")
             let plan = ControlPlan(goal: "Budget", steps: ["Click A1", "Paste table"])
             let m = ControlPrompt.messages(plan: plan, done: [], approvedReason: nil, screenshotBase64: "AAA", languageName: "Indonesian")
@@ -114,24 +128,42 @@ enum ControlChecks {
         }
 
         Harness.run("ControlRun") {
-            let ok = ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: nil)
+            let ok = ControlFacts(frontmostIsTarget: true, focus: .notSecure, labelAtClick: nil)
             var run = ControlRun()
             let bold = ControlAction.keys(KeyCombo.parse("cmd+b")!)
             expectEqual(run.check(bold, facts: ok), .perform, "plain shortcut")
             expectEqual(run.check(.keys(KeyCombo.parse("cmd+q")!), facts: ok), .askUser("This shortcut can close or delete things: cmd+q"), "risky shortcut")
-            expectEqual(run.check(.type("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field")
-            let sec = ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)
+            expectEqual(run.check(.type("x"), facts: ControlFacts(frontmostIsTarget: true, focus: .passwordField, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field")
+            let sec = ControlFacts(frontmostIsTarget: true, focus: .passwordField, labelAtClick: nil)
+            let on = ControlFacts(frontmostIsTarget: true, focus: .secureInputOn, labelAtClick: nil)
+            let unk = ControlFacts(frontmostIsTarget: true, focus: .unknown, labelAtClick: nil)
+            expectEqual(run.check(.type("x"), facts: on), .stop("Secure typing is on, so a password box may be selected somewhere. Click out of it, then ask me again."), "secure input copy")
+            expectEqual(run.check(.paste("x"), facts: unk), .stop("I couldn't check which field is selected, so I stopped to be safe."), "unknown copy")
+            expectEqual(run.check(.keys(KeyCombo.parse("tab")!), facts: on), .perform, "secure input + tab")
+            expectEqual(run.check(.keys(KeyCombo.parse("a")!), facts: unk), .stop("I couldn't check which field is selected, so I stopped to be safe."), "unknown + keys a")
+            expectEqual(ControlRules.secureMessage(.notSecure), nil, "no copy when not secure")
             let pw = ControlDecision.stop("That's a password field. Please type it yourself.")
             expectEqual(run.check(.keys(KeyCombo.parse("a")!), facts: sec), pw, "secure + keys a")
             expectEqual(run.check(.keys(KeyCombo.parse("cmd+v")!), facts: sec), pw, "secure + keys cmd+v")
             expectEqual(run.check(.keys(KeyCombo.parse("tab")!), facts: sec), .perform, "secure + tab")
             expectEqual(run.check(.keys(KeyCombo.parse("shift+tab")!), facts: sec), .perform, "secure + shift+tab")
-            expectEqual(run.check(.paste("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field paste")
-            expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Send")), .askUser("This looks like a \"Send\" button."), "risky label")
-            expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Sender name")), .perform, "whole words only")
+            expectEqual(run.check(.paste("x"), facts: ControlFacts(frontmostIsTarget: true, focus: .passwordField, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field paste")
+            expectEqual(run.check(.click(1, 1, target: nil), facts: ControlFacts(frontmostIsTarget: true, focus: .notSecure, labelAtClick: "Send")), .askUser("This looks like a \"Send\" button."), "risky label")
+            expectEqual(run.check(.click(1, 1, target: nil), facts: ControlFacts(frontmostIsTarget: true, focus: .notSecure, labelAtClick: "Sender name")), .perform, "whole words only")
+            let clickAt = { (target: String?) in ControlAction.click(1, 1, target: target) }
+            expectEqual(run.check(clickAt("Share button"), facts: ok), .askUser("I'm about to click \"Share button\"."), "risky target, no AX label")
+            expectEqual(run.check(clickAt("Share button"), facts: ControlFacts(frontmostIsTarget: true, focus: .notSecure, labelAtClick: "Send")),
+                        .askUser("This looks like a \"Send\" button."), "risky AX label wins over target")
+            expectEqual(run.check(clickAt("cell B2"), facts: ok), .perform, "harmless target")
+            expectEqual(run.check(clickAt("共有ボタン"), facts: ok), .askUser("I'm about to click \"共有ボタン\"."), "CJK risky word in target")
+            var clicks = ControlRun()
+            clicks.recordPerformed(clickAt("A")); clicks.recordPerformed(clickAt("B"))
+            expectEqual(clicks.check(clickAt("C"), facts: ok), .askUser("I'm repeating the same step."), "same point, different targets repeat")
+            clicks.recordPerformed(.click(2, 2, target: nil))
+            expectEqual(clicks.check(clickAt("C"), facts: ok), .perform, "different point is not a repeat")
             expect(ControlRules.isRiskyLabel("Hapus baris") && ControlRules.isRiskyLabel("送信する") && !ControlRules.isRiskyLabel("Bold"), "languages")
             expect(ControlRules.isRiskyLabel("Sign out") && ControlRules.isRiskyLabel("SEND now") && ControlRules.isRiskyLabel("Delete"), "phrases and case")
-            expectEqual(run.check(bold, facts: ControlFacts(frontmostIsTarget: false, focusedIsSecure: false, labelAtClick: nil)), .askUser("Another app is in front."), "other app")
+            expectEqual(run.check(bold, facts: ControlFacts(frontmostIsTarget: false, focus: .notSecure, labelAtClick: nil)), .askUser("Another app is in front."), "other app")
             run.recordPerformed(bold); run.recordPerformed(bold)
             expectEqual(run.check(bold, facts: ok), .askUser("I'm repeating the same step."), "third repeat")
             var mixed = ControlRun()
@@ -298,20 +330,24 @@ enum ControlChecks {
 
         Harness.run("SecureDecision") {
             func d(_ on: Bool = false, focus: AXError = .success, roleErr: AXError = .success, role: String? = "AXTextField",
-                   subErr: AXError = .success, sub: String? = nil) -> Bool {
+                   subErr: AXError = .success, sub: String? = nil) -> FocusSecurity {
                 MacController.secureDecision(secureInputOn: on, focusError: focus, roleError: roleErr, role: role,
                                              subroleError: subErr, subrole: sub)
             }
-            expect(d(true, focus: .noValue), "secure input on -> true, even with nothing focused")
-            expect(d(focus: .noValue) == false, "nothing focused -> false")
-            expect(d(focus: .cannotComplete), "focus read error -> true")
-            expect(d(roleErr: .cannotComplete), "role read error -> true")
-            expect(d(role: "AXSecureTextField"), "role AXSecureTextField -> true")
-            expect(d(subErr: .noValue) == false, "subrole noValue -> false")
-            expect(d(subErr: .attributeUnsupported) == false, "subrole attributeUnsupported -> false (System Settings outline)")
-            expect(d(subErr: .cannotComplete), "subrole cannotComplete -> true")
-            expect(d(sub: "AXSecureTextField"), "subrole AXSecureTextField -> true")
-            expect(d(sub: "AXSearchField") == false, "ordinary subrole -> false")
+            expectEqual(d(true, role: "AXSecureTextField"), .passwordField, "secure input on + AX password field")
+            expectEqual(d(true), .secureInputOn, "secure input on + ordinary field")
+            expectEqual(d(true, focus: .noValue), .secureInputOn, "secure input on + nothing focused")
+            expectEqual(d(true, sub: "AXSecureTextField"), .passwordField, "secure input on + secure subrole")
+            expectEqual(d(true, roleErr: .cannotComplete), .secureInputOn, "secure input on + role read error")
+            expectEqual(d(subErr: .cannotComplete), .unknown, "secure input off + subrole cannotComplete")
+            expectEqual(d(focus: .cannotComplete), .unknown, "focus read error")
+            expectEqual(d(roleErr: .cannotComplete), .unknown, "role read error")
+            expectEqual(d(subErr: .attributeUnsupported), .notSecure, "subrole attributeUnsupported (System Settings outline)")
+            expectEqual(d(subErr: .noValue), .notSecure, "subrole noValue")
+            expectEqual(d(focus: .noValue), .notSecure, "nothing focused, secure input off")
+            expectEqual(d(role: "AXSecureTextField"), .passwordField, "role AXSecureTextField")
+            expectEqual(d(sub: "AXSecureTextField"), .passwordField, "subrole AXSecureTextField")
+            expectEqual(d(sub: "AXSearchField"), .notSecure, "ordinary subrole")
         }
 
         Harness.run("PromptBuilderControl") {

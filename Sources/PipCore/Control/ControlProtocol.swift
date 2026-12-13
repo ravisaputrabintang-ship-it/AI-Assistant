@@ -77,7 +77,8 @@ public enum ControlAction: Equatable, Sendable {
     case keys(KeyCombo)
     case type(String)
     case paste(String)
-    case click(Double, Double)
+    /// `target` is the model's own name for what it clicks ("Share button"), at most 80 characters, or nil.
+    case click(Double, Double, target: String?)
     case scroll(ScrollDirection, Int)
     case done(String)
     case ask(String)
@@ -88,7 +89,9 @@ public enum ControlAction: Equatable, Sendable {
         case .keys(let combo): return "keys \(combo)"
         case .type(let t): return "type len=\(t.count)"
         case .paste(let t): return "paste len=\(t.count)"
-        case .click(let a, let b): return "click \(Self.number(a)),\(Self.number(b))"
+        case .click(let a, let b, let target):
+            // The target can echo screen content, so only its length is logged.
+            return "click \(Self.number(a)),\(Self.number(b)) target=\(target?.count ?? 0)"
         case .scroll(let d, let n): return "scroll \(d.rawValue) \(n)"
         case .done: return "done"
         case .ask: return "ask"
@@ -101,7 +104,9 @@ public enum ControlAction: Equatable, Sendable {
         case .keys(let combo): return "keys \(combo)"
         case .type(let t): return "type \"\(Self.cut(t))\""
         case .paste(let t): return "paste \"\(Self.cut(t))\""
-        case .click(let a, let b): return "click point_2d [\(Self.number(a)),\(Self.number(b))]"
+        case .click(let a, let b, let target):
+            let base = "click point_2d [\(Self.number(a)),\(Self.number(b))]"
+            return target.map { base + " target \"\(Self.cut($0))\"" } ?? base
         case .scroll(let d, let n): return "scroll \(d.rawValue) \(n)"
         case .done(let s): return "done: \(Self.cut(s))"
         case .ask(let s): return "ask: \(Self.cut(s))"
@@ -155,7 +160,7 @@ public enum ControlProtocol {
             guard let p = obj["point_2d"] as? [Any], p.count == 2,
                   let a = number(p[0]), let b = number(p[1]),
                   (0...1000).contains(a), (0...1000).contains(b) else { return nil }
-            return .click(a, b)
+            return .click(a, b, target: clickTarget(obj["target"]))
         case "scroll":
             guard let d = (obj["direction"] as? String).flatMap(ScrollDirection.init(rawValue:)) else { return nil }
             let amount = obj["amount"].flatMap(number).map { Int(min(max($0, 1), 10)) } ?? 3
@@ -168,6 +173,12 @@ public enum ControlProtocol {
         default:
             return nil
         }
+    }
+
+    /// The optional click `target`: a string, trimmed, cut to 80 characters; empty or not a string is nil.
+    private static func clickTarget(_ v: Any?) -> String? {
+        guard let s = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return String(s.prefix(80))
     }
 
     private static func number(_ v: Any) -> Double? {

@@ -181,29 +181,36 @@ public final class MacController {
         return el
     }
 
-    /// The decision behind `focusedElementIsSecure()`, pure so it can be checked. True ("do not type") when:
-    /// secure event input is on (browsers and NSSecureTextField turn it on for password fields, also when
-    /// their AX tree is hidden); reading the focused element failed with anything but `.noValue`; reading its
-    /// role failed; the role is AXSecureTextField; a subrole read failed with anything but `.noValue` /
-    /// `.attributeUnsupported` (those two mean "no subrole"); or the subrole is AXSecureTextField.
-    /// Nothing focused (`.noValue`) is false.
+    /// The decision behind `focusSecurity()`, pure so it can be checked.
+    /// - `.passwordField`: Accessibility positively shows a secure field (role or subrole AXSecureTextField);
+    /// - `.secureInputOn`: otherwise, secure event input is on (browsers and NSSecureTextField turn it on for
+    ///   password fields, also when their AX tree is hidden, and Chrome keeps it on while a password box
+    ///   stays selected, even in the background);
+    /// - `.unknown`: otherwise, a read failed in a way that fails closed (the focused element with anything but
+    ///   `.noValue`, its role, or its subrole with anything but `.noValue` / `.attributeUnsupported`,
+    ///   which mean "no subrole");
+    /// - `.notSecure`: otherwise. Nothing focused (`.noValue`) is not secure.
     public nonisolated static func secureDecision(secureInputOn: Bool, focusError: AXError,
                                                   roleError: AXError, role: String?,
-                                                  subroleError: AXError, subrole: String?) -> Bool {
-        if secureInputOn { return true }
-        if focusError == .noValue { return false }
-        guard focusError == .success else { return true }
-        guard roleError == .success else { return true }
-        if role == "AXSecureTextField" { return true }
-        if subroleError == .noValue || subroleError == .attributeUnsupported { return false }
-        guard subroleError == .success else { return true }
-        return subrole == "AXSecureTextField"
+                                                  subroleError: AXError, subrole: String?) -> FocusSecurity {
+        let secureRole = "AXSecureTextField"
+        if focusError == .success {
+            if roleError == .success, role == secureRole { return .passwordField }
+            if subroleError == .success, subrole == secureRole { return .passwordField }
+        }
+        if secureInputOn { return .secureInputOn }
+        if focusError == .noValue { return .notSecure }
+        guard focusError == .success else { return .unknown }
+        guard roleError == .success else { return .unknown }
+        if subroleError == .noValue || subroleError == .attributeUnsupported { return .notSecure }
+        guard subroleError == .success else { return .unknown }
+        return .notSecure
     }
 
-    /// True when typing now could land in a password field. Fails closed (see `secureDecision`).
-    public func focusedElementIsSecure() -> Bool {
+    /// Whether typing now could land in a password field, and which kind of evidence says so. Fails closed
+    /// (see `secureDecision`).
+    public func focusSecurity() -> FocusSecurity {
         let secureInput = IsSecureEventInputEnabled()
-        if secureInput { return true }
         var v: CFTypeRef?
         var focusErr = AXUIElementCopyAttributeValue(Self.systemWide(), kAXFocusedUIElementAttribute as CFString, &v)
         if focusErr == .success, v == nil || CFGetTypeID(v!) != AXUIElementGetTypeID() { focusErr = .failure }

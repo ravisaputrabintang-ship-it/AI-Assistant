@@ -69,7 +69,7 @@ final class ControlSession {
         guard startWatcher() else {
             let secure = IsSecureEventInputEnabled()
             PipLog.info("control not started reason=no-stop-watcher secure_input=\(secure)")
-            end(secure ? "Secure input is on (a password field may be active), so I can't watch for the stop key and won't start."
+            end(secure ? (ControlRules.secureMessage(.secureInputOn) ?? "")
                        : "I can't watch for the stop key (Accessibility is off, or another app holds Esc), so I won't start.")
             return
         }
@@ -225,17 +225,17 @@ final class ControlSession {
     /// the label under a click point (mapped through the screenshot's display bounds).
     private func facts(for action: ControlAction, shot: Screenshot) -> ControlFacts {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier
-        var secure = false
+        var focus = FocusSecurity.notSecure
         var label: String?
         switch action {
         case .type, .paste, .keys:
-            secure = controller.focusedElementIsSecure()
-        case .click(let a, let b):
+            focus = controller.focusSecurity()
+        case .click(let a, let b, _):
             label = controller.label(at: screenPoint(a, b, shot))
         default:
             break
         }
-        return ControlFacts(frontmostIsTarget: front, focusedIsSecure: secure, labelAtClick: label)
+        return ControlFacts(frontmostIsTarget: front, focus: focus, labelAtClick: label)
     }
 
     private func screenPoint(_ a: Double, _ b: Double, _ shot: Screenshot) -> CGPoint {
@@ -268,7 +268,7 @@ final class ControlSession {
         case .paste(let text):
             PipLog.info("control action #\(n) \(action.logDescription)")
             await controller.paste(text)   // restores the clipboard itself, also when cut short
-        case .click(let a, let b):
+        case .click(let a, let b, _):
             let p = screenPoint(a, b, shot)
             PipLog.info("control action #\(n) \(action.logDescription) at=(\(Int(p.x.rounded())),\(Int(p.y.rounded())))")
             controller.click(at: p)

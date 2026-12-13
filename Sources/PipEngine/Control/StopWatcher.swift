@@ -10,13 +10,10 @@ import Carbon.HIToolbox
 /// the NSEvent monitors.
 @MainActor
 public final class StopWatcher {
-    private static let escSignature: OSType = 0x5049_5345   // 'PISE', distinct from HotkeyManager's 'PIPH'
-    private static let escID: UInt32 = 2
-
     private var globalMonitor: Any?
     private var localMonitor: Any?
-    private var escHotKey: EventHotKeyRef?
-    private var escHandler: EventHandlerRef?
+    /// 'PISE', distinct from HotkeyManager's 'PIPH' and the approval panel's 'PIPA'.
+    private let esc = EscHotkey(signature: 0x5049_5345, id: 2, logName: "stop watcher")
     private var onStop: ((String) -> Void)?
     private var armed = false
     private var fired = false
@@ -71,7 +68,7 @@ public final class StopWatcher {
     /// the front app instead of stopping the run; waits 150 ms (delivery is asynchronous), then takes Esc
     /// back if still armed. If Esc cannot be re-registered the run is stopped ("no-stop-watcher").
     public func releasingEsc(_ body: () -> Void) async {
-        let wasHeld = escHotKey != nil
+        let wasHeld = esc.isHeld
         unregisterEsc()
         body()
         guard wasHeld else { return }
@@ -87,44 +84,8 @@ public final class StopWatcher {
     }
 
     private func registerEsc() -> Bool {
-        guard escHotKey == nil else { return true }
-        if escHandler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            let userData = Unmanaged.passUnretained(self).toOpaque()
-            let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
-                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
-                var id = EventHotKeyID()
-                let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                               EventParamType(typeEventHotKeyID), nil,
-                                               MemoryLayout<EventHotKeyID>.size, nil, &id)
-                // Other hotkeys (Pip's push-to-talk) pass through untouched.
-                guard status == noErr, id.signature == StopWatcher.escSignature, id.id == StopWatcher.escID else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                let watcher = Unmanaged<StopWatcher>.fromOpaque(userData).takeUnretainedValue()
-                MainActor.assumeIsolated { watcher.fire("esc") }
-                return noErr
-            }, 1, &spec, userData, &escHandler)
-            guard status == noErr else {
-                PipLog.error("stop watcher: InstallEventHandler failed status=\(status)")
-                return false
-            }
-        }
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: Self.escSignature, id: Self.escID),
-                                         GetApplicationEventTarget(), 0, &ref)
-        guard status == noErr, let ref else {
-            PipLog.error("stop watcher: Esc hotkey registration failed status=\(status)")
-            return false
-        }
-        escHotKey = ref
-        return true
+        esc.hold { [weak self] in self?.fire("esc") }
     }
 
-    private func unregisterEsc() {
-        if let escHotKey { UnregisterEventHotKey(escHotKey) }
-        escHotKey = nil
-        if let escHandler { RemoveEventHandler(escHandler) }
-        escHandler = nil
-    }
+    private func unregisterEsc() { esc.release() }
 }

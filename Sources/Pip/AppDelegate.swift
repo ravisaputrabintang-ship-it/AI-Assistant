@@ -815,9 +815,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             target.activate()
             try? await Task.sleep(for: .milliseconds(300))
             // R18: never paste into a password field; hand back to the user.
-            guard !self.macController.focusedElementIsSecure() else {
-                PipLog.info("paste: secure field, not pasting")
-                let message = "That's a password field. Please type it yourself."
+            let focus = self.macController.focusSecurity()
+            if let message = ControlRules.secureMessage(focus) {
+                PipLog.info("paste: not pasting focus=\(focus)")
                 self.overlay.show(.message(message), hideAfter: 8)
                 self.speak(message, languageCode: "en")
                 return

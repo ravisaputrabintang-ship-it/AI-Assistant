@@ -1,5 +1,6 @@
 import AppKit
 import PipCore
+import PipEngine
 import SwiftUI
 
 /// The chat box look: warm yellow body, thick black outline, black capsule buttons with yellow text,
@@ -96,10 +97,12 @@ final class ApprovalPanelController {
     private var panel: ApprovalNSPanel?
     private var completion: ((Bool) -> Void)?
     private var timeoutWork: DispatchWorkItem?
-    /// Esc anywhere while the panel is up counts as Cancel. The panel never becomes key, so its own
-    /// keyDown never sees Esc; a global monitor does (it needs Accessibility; without it Esc is simply
-    /// not seen and Cancel, the timeout or the hotkey still close the panel).
-    private var escMonitors: [Any] = []
+    /// Plain Esc anywhere while the panel is up counts as Cancel. The panel never becomes key, and this
+    /// macOS shows no other app's key presses to NSEvent monitors, so Esc is a Carbon hotkey ('PIPA', id 3)
+    /// held only while a panel shows. If it can't be registered (the OSStatus is logged), Cancel and the
+    /// timeout still close the panel. Never held together with the run's stop watcher ('PISE'): the session
+    /// stops the watcher before it shows a panel and starts it again after the answer.
+    private let esc = EscHotkey(signature: 0x5049_5041, id: 3, logName: "approval panel")
 
     var isShowing: Bool { panel != nil }
 
@@ -133,7 +136,7 @@ final class ApprovalPanelController {
         panel.setFrameOrigin(Self.origin(for: size))
         self.panel = panel
         panel.orderFrontRegardless()
-        watchEscape()
+        _ = esc.hold { [weak self] in self?.finish(false) }
 
         let work = DispatchWorkItem { [weak self] in self?.finish(false) }
         timeoutWork = work
@@ -143,24 +146,10 @@ final class ApprovalPanelController {
     /// Closes the panel; counts as "No" if it was still waiting.
     func close() { finish(false) }
 
-    private func watchEscape() {
-        let handle: (NSEvent) -> Void = { [weak self] event in
-            if event.keyCode == 53 { self?.finish(false) }
-        }
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in
-            MainActor.assumeIsolated { handle(event) }
-        }) { escMonitors.append(m) }
-        if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
-            MainActor.assumeIsolated { handle(event) }
-            return event
-        }) { escMonitors.append(m) }
-    }
-
     private func finish(_ answer: Bool) {
         timeoutWork?.cancel()
         timeoutWork = nil
-        for m in escMonitors { NSEvent.removeMonitor(m) }
-        escMonitors = []
+        esc.release()
         panel?.orderOut(nil)
         panel = nil
         guard let done = completion else { return }

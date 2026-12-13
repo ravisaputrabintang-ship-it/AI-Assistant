@@ -1,8 +1,8 @@
 public enum ControlPrompt {
     static var clickForm: String {
         switch ControlPoint.order {
-        case .xy: return "{\"action\":\"click\",\"point_2d\":[x,y]}"
-        case .yx: return "{\"action\":\"click\",\"point_2d\":[y,x]}"
+        case .xy: return "{\"action\":\"click\",\"point_2d\":[x,y],\"target\":\"<what you click, 2-5 words>\"}"
+        case .yx: return "{\"action\":\"click\",\"point_2d\":[y,x],\"target\":\"<what you click, 2-5 words>\"}"
         }
     }
 
@@ -26,6 +26,7 @@ public enum ControlPrompt {
             "{\"action\":\"done\",\"summary\":\"...\"}",
             "{\"action\":\"ask\",\"reason\":\"...\"}",
             pointSentence,
+            "Always name the click target in \"target\", like \"Share button\" or \"cell B2\".",
             "Prefer keys, type and paste (paste tables as tab-separated rows, one row per line); use click only when no key works.",
             "Use ask before anything outside the plan, and before sending, deleting, submitting, buying, paying, posting, publishing or sharing.",
             "Never type passwords: use ask instead.",

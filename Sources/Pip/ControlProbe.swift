@@ -71,7 +71,7 @@ enum ControlProbe {
                 PipLog.info("probe manualAX app=\(id) result=\(r.rawValue)")
             }
             let at = CGEvent(source: nil)?.location ?? .zero
-            let secure = controller.focusedElementIsSecure()
+            let secure = controller.focusSecurity()
             let len = controller.label(at: at)?.count ?? 0
             let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
             PipLog.info("probe secure=\(secure) secureInput=\(IsSecureEventInputEnabled()) app=\(app) "

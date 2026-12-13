@@ -36,15 +36,38 @@ public enum ControlRules {
     }
 }
 
+/// What Pip could tell about the focused field. Anything but `.notSecure` stops typing, each with its own words.
+public enum FocusSecurity: Equatable, Sendable {
+    case notSecure
+    /// Accessibility positively shows a secure text field.
+    case passwordField
+    /// Secure event input is on (a browser keeps it on while a password box stays selected), AX shows no password field.
+    case secureInputOn
+    /// Reading the focused element failed, so Pip can't tell.
+    case unknown
+}
+
+extension ControlRules {
+    /// What Pip shows and says when typing is stopped for `focus`; nil for `.notSecure`.
+    public static func secureMessage(_ focus: FocusSecurity) -> String? {
+        switch focus {
+        case .notSecure: return nil
+        case .passwordField: return "That's a password field. Please type it yourself."
+        case .secureInputOn: return "Secure typing is on, so a password box may be selected somewhere. Click out of it, then ask me again."
+        case .unknown: return "I couldn't check which field is selected, so I stopped to be safe."
+        }
+    }
+}
+
 /// What Pip observed just before an action: front app, focused field, label under the click point.
 public struct ControlFacts: Sendable {
     public var frontmostIsTarget: Bool
-    public var focusedIsSecure: Bool
+    public var focus: FocusSecurity
     public var labelAtClick: String?
 
-    public init(frontmostIsTarget: Bool, focusedIsSecure: Bool, labelAtClick: String?) {
+    public init(frontmostIsTarget: Bool, focus: FocusSecurity, labelAtClick: String?) {
         self.frontmostIsTarget = frontmostIsTarget
-        self.focusedIsSecure = focusedIsSecure
+        self.focus = focus
         self.labelAtClick = labelAtClick
     }
 }
@@ -72,24 +95,34 @@ public struct ControlRun: Sendable {
         if performed >= Self.maxActions { return .stop("I reached \(Self.maxActions) actions and stopped.") }
         if case .ask(let reason) = a { return .askUser(reason) }
         if !facts.frontmostIsTarget { return .askUser("Another app is in front.") }
-        let secureStop = ControlDecision.stop("That's a password field. Please type it yourself.")
+        let secureStop = ControlRules.secureMessage(facts.focus).map(ControlDecision.stop)
         switch a {
         case .type, .paste:
-            if facts.focusedIsSecure { return secureStop }
+            if let secureStop { return secureStop }
         case .keys(let combo):
-            if facts.focusedIsSecure && !Self.isSecureSafe(combo) { return secureStop }
+            if let secureStop, !Self.isSecureSafe(combo) { return secureStop }
             if ControlRules.riskyShortcuts.contains(combo) {
                 return .askUser("This shortcut can close or delete things: \(combo)")
             }
-        case .click:
+        case .click(_, _, let target):
             if let label = facts.labelAtClick, ControlRules.isRiskyLabel(label) {
                 return .askUser("This looks like a \"\(label)\" button.")
+            }
+            // Chrome's page labels are often unreadable by Accessibility, so the model's own name counts too.
+            if let target, ControlRules.isRiskyLabel(target) {
+                return .askUser("I'm about to click \"\(target)\".")
             }
         default:
             break
         }
-        if lastTwo.count == 2, lastTwo.allSatisfy({ $0 == a }) { return .askUser("I'm repeating the same step.") }
+        if lastTwo.count == 2, lastTwo.allSatisfy({ Self.sameStep($0, a) }) { return .askUser("I'm repeating the same step.") }
         return .perform
+    }
+
+    /// Equal actions; clicks compare by point only, the model's `target` wording may differ.
+    private static func sameStep(_ x: ControlAction, _ y: ControlAction) -> Bool {
+        if case .click(let a, let b, _) = x, case .click(let c, let d, _) = y { return a == c && b == d }
+        return x == y
     }
 
     /// Keys that move focus without entering text: tab, escape and arrows (no modifiers), or shift+tab.
