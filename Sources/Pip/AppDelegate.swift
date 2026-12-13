@@ -636,56 +636,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Streams the answer from Gemini; a timer gives up if no text has come within `BrainChooser.firstTextTimeout`.
-    /// Returns true when the local model should answer instead: Gemini failed before any text was shown.
+    /// A failure before any text gets one more try (`FallbackRule.afterFailure`). Returns true when the local
+    /// model should answer instead. Returns false when the answer is done, the user stopped it, or Pip gave up.
     private func answerOnline(_ messages: [ChatMessage], into streamed: StreamedAnswer) async -> Bool {
         let gemini = geminiClient()
-        let stream = Task { @MainActor [weak self] in
-            guard !Task.isCancelled else { return }   // stopped before it started: send nothing
-            for try await piece in gemini.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
-                guard !Task.isCancelled, self?.add(piece, to: streamed) == true else { break }
+        var attempt = 1
+        while true {
+            let stream = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }   // stopped before it started: send nothing
+                for try await piece in gemini.stream(messages: messages, thinking: GeminiProtocol.defaultThinking) {
+                    guard !Task.isCancelled, self?.add(piece, to: streamed) == true else { break }
+                }
+            }
+            // Sets the flag before cancelling, so a timeout is never taken for the user stopping the answer.
+            let timer = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(BrainChooser.firstTextTimeout))
+                guard !Task.isCancelled, !streamed.gotText else { return }
+                streamed.timedOut = true
+                stream.cancel()
+            }
+            // The stream runs in its own task (so the timer can stop it alone); the user's stop reaches it here.
+            let result = await withTaskCancellationHandler {
+                await stream.result
+            } onCancel: {
+                stream.cancel()
+                timer.cancel()
+            }
+            timer.cancel()
+            guard !Task.isCancelled else { return false }   // the user stopped the answer
+
+            let error: Error?
+            if streamed.timedOut {
+                error = GeminiError.failure(.timeout)
+            } else if case .failure(let e) = result {
+                error = e
+            } else {
+                error = nil
+            }
+            guard let failure = FallbackRule.shouldFallBack(error: error, gotText: streamed.gotText) else {
+                if let error {
+                    // Some text was already shown and spoken: keep it and end here, so nothing is said twice.
+                    PipLog.info("brain=online interrupted reason=\(FallbackRule.failure(for: error)?.logReason ?? "cancelled")")
+                } else {
+                    chooser.recordSuccess()
+                }
+                finishAnswer(streamed)
+                return false
+            }
+            let stillOnline = chooseBrain() == .online
+            switch FallbackRule.afterFailure(failure, attempt: attempt, stillOnline: stillOnline) {
+            case .retry:
+                PipLog.info("brain=online retry reason=\(failure.logReason) attempt=\(attempt + 1)")
+                streamed.timedOut = false   // no text came, so the next attempt starts clean
+                attempt += 1
+            case .local(let backoff):
+                if backoff { chooser.recordFailure(failure, at: Date()) }
+                PipLog.info("brain=online→local reason=\(failure.logReason)")
+                syncLocalModel("gemini failed")   // the local model answers this one (and those during a back-off)
+                streamed.isOnline = false
+                updateStatusLine(state: "thinking")   // "Gemini key not accepted" shows at once
+                return true
+            case .giveUp:
+                // A hiccup, not a reason to load the 2.7 GB local model: say so and let the user ask again.
+                PipLog.info("brain=online gave-up reason=\(failure.logReason) attempts=\(attempt)")
+                answerTask = nil
+                updateStatusLine(state: "idle")
+                overlay.show(.message("Gemini didn't answer. Try again in a moment."), hideAfter: 6)
+                return false
             }
         }
-        // Sets the flag before cancelling, so a timeout is never taken for the user stopping the answer.
-        let timer = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(BrainChooser.firstTextTimeout))
-            guard !Task.isCancelled, !streamed.gotText else { return }
-            streamed.timedOut = true
-            stream.cancel()
-        }
-        // The stream runs in its own task (so the timer can stop it alone); the user's stop reaches it here.
-        let result = await withTaskCancellationHandler {
-            await stream.result
-        } onCancel: {
-            stream.cancel()
-            timer.cancel()
-        }
-        timer.cancel()
-        guard !Task.isCancelled else { return false }   // the user stopped the answer
-
-        let error: Error?
-        if streamed.timedOut {
-            error = GeminiError.failure(.timeout)
-        } else if case .failure(let e) = result {
-            error = e
-        } else {
-            error = nil
-        }
-        if let failure = FallbackRule.shouldFallBack(error: error, gotText: streamed.gotText) {
-            chooser.recordFailure(failure, at: Date())
-            PipLog.info("brain=online→local reason=\(failure.logReason)")
-            syncLocalModel("gemini failed")   // the local model answers this one and those during the back-off
-            streamed.isOnline = false
-            updateStatusLine(state: "thinking")   // "Gemini key not accepted" shows at once
-            return true
-        }
-        if let error {
-            // Some text was already shown and spoken: keep it and end here, so nothing is said twice.
-            PipLog.info("brain=online interrupted reason=\(FallbackRule.failure(for: error)?.logReason ?? "cancelled")")
-        } else {
-            chooser.recordSuccess()
-        }
-        finishAnswer(streamed)
-        return false
     }
 
     /// Streams the answer from the local model, as before the online brain.

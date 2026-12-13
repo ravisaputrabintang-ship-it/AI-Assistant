@@ -24,6 +24,17 @@ public enum GeminiFailure: Equatable, Sendable {
         }
     }
 
+    /// True when asking Gemini again a moment later may work: a timeout, an empty answer, or a network or
+    /// server error. False for quota and a rejected key, which retrying cannot fix, and for "blocked" and
+    /// "no-key", which mean the Allow Internet switch or the key changed during the request.
+    public var isTransient: Bool {
+        switch self {
+        case .timeout, .noText: true
+        case .quota, .keyRejected: false
+        case .other(let detail): detail != "blocked" && detail != "no-key"
+        }
+    }
+
     /// Maps an HTTP status and Google's error status string to a failure. Quota is checked first.
     public static func from(httpStatus: Int, errorStatus: String?) -> GeminiFailure {
         if httpStatus == 429 || errorStatus == "RESOURCE_EXHAUSTED" {
@@ -44,8 +55,31 @@ public enum GeminiError: Error, Equatable, Sendable {
     case failure(GeminiFailure)
 }
 
+/// What to do after a Gemini attempt failed before any text arrived.
+public enum OnlineFailureAction: Equatable, Sendable {
+    /// Ask Gemini once more.
+    case retry
+    /// Stop. Tell the user to try again. The local model is not loaded and no back-off starts.
+    case giveUp
+    /// Answer this question with the local model. `backoff`: also stop using Gemini for a while.
+    case local(backoff: Bool)
+}
+
 /// What to do after a Gemini attempt: answer this question locally, or keep what Gemini gave.
 public enum FallbackRule {
+    /// How many times Pip asks Gemini for one question.
+    public static let maxOnlineAttempts = 2
+
+    /// What to do after a Gemini attempt failed with no text. A failure that retrying cannot fix goes local
+    /// with a back-off. If the network dropped or the Allow Internet switch went off (`stillOnline` false),
+    /// this question goes local without a back-off. Otherwise a hiccup gets one more try, and then Pip
+    /// gives up: loading the 2.7 GB local model for a hiccup freezes a small Mac.
+    public static func afterFailure(_ failure: GeminiFailure, attempt: Int, stillOnline: Bool) -> OnlineFailureAction {
+        guard failure.isTransient else { return .local(backoff: true) }
+        guard stillOnline else { return .local(backoff: false) }
+        return attempt < maxOnlineAttempts ? .retry : .giveUp
+    }
+
     /// The failure an error from a Gemini attempt stands for; nil for a cancellation (the user stopped it).
     /// `blocked` and `noKey` only happen in a race after `BrainChooser.choose` said online.
     public static func failure(for error: Error) -> GeminiFailure? {

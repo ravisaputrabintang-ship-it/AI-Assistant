@@ -188,6 +188,31 @@ enum BrainChecks {
                         "error:network:-1009", "interruptedReason")
         }
 
+        Harness.run("OnlineRetry") {
+            expectEqual(FallbackRule.maxOnlineAttempts, 2, "maxOnlineAttempts")
+            for f in [GeminiFailure.timeout, .noText, .other("http-500"), .other("network:-1009"), .other("unknown")] {
+                expect(f.isTransient, "transient \(f.logReason)")
+            }
+            for f in [GeminiFailure.quota, .keyRejected, .other("blocked"), .other("no-key")] {
+                expect(!f.isTransient, "notTransient \(f.logReason)")
+            }
+            let table: [(GeminiFailure, Int, Bool, OnlineFailureAction)] = [
+                (.timeout, 1, true, .retry),
+                (.timeout, 2, true, .giveUp),
+                (.noText, 1, true, .retry),
+                (.other("http-503"), 2, true, .giveUp),
+                (.timeout, 1, false, .local(backoff: false)),
+                (.timeout, 2, false, .local(backoff: false)),
+                (.quota, 1, true, .local(backoff: true)),
+                (.keyRejected, 1, true, .local(backoff: true)),
+                (.other("blocked"), 1, false, .local(backoff: true)),
+            ]
+            for (f, attempt, online, want) in table {
+                expectEqual(FallbackRule.afterFailure(f, attempt: attempt, stillOnline: online), want,
+                            "afterFailure \(f.logReason) #\(attempt) online=\(online)")
+            }
+        }
+
         Harness.run("GeminiProtocol") {
             let msgs = [ChatMessage(role: "system", content: "SYS"),
                         ChatMessage(role: "user", content: "q1"), ChatMessage(role: "assistant", content: "a1"),
