@@ -249,6 +249,16 @@ public enum ControlText {
         return String(flat.prefix(limit - 1)) + "…"
     }
 
+    /// Preview rows for the paste panel: tabs shown as " | ", each row clipped, at most the first 5,
+    /// then "… and <k> more rows". An empty trailing line is ignored.
+    public static func pasteRows(_ text: String, maxRows: Int = 5) -> [String] {
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        let rows = lines.map { clip($0.replacingOccurrences(of: "\t", with: " | ")) }
+        guard rows.count > maxRows else { return rows }
+        return Array(rows.prefix(maxRows)) + ["… and \(rows.count - maxRows) more rows"]
+    }
+
     /// Splits text for typing: a line break becomes a Return press, a tab a Tab press, the rest stays text.
     public static func typingChunks(_ s: String) -> [TypingChunk] {
         var out: [TypingChunk] = []

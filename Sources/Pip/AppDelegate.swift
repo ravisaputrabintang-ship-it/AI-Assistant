@@ -573,17 +573,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Only an online answer that saw the screen may propose a plan; the local model is never told it can act.
             let canAct = online && shot != nil
             streamed.hadScreenshot = shot != nil
+            // Only the local model may offer a paste, and only for a do-request (R17).
+            let canPaste = ActionIntent.looksLikeDoRequest(t.text)
+            streamed.canPaste = canPaste
             let messages = PromptBuilder.messages(history: past, userText: t.text, languageName: language,
                                                   imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
-                                                  canAct: canAct)
+                                                  canAct: canAct, canPaste: !online && canPaste)
             guard let self, !Task.isCancelled else { return }   // stopped while routing: send nothing
             if online {
                 let fallBack = await self.answerOnline(messages, into: streamed)
                 guard fallBack else { return }
             }
-            let localMessages = canAct
+            // After a fallback the local model gets no PLAN sentence, but may get the paste one (R6, R17).
+            let localMessages = online
                 ? PromptBuilder.messages(history: past, userText: t.text, languageName: language,
-                                         imageBase64: shot?.base64, placement: .afterImage, unclear: unclear)
+                                         imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
+                                         canPaste: canPaste)
                 : messages
             await self.answerLocally(localMessages, model: model, into: streamed)
         }
@@ -743,6 +748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusLine(state: speaker.isSpeaking ? "speaking" : "idle")
         if !speaker.isSpeaking { overlay.show(lastAnswerPhase ?? .message(""), hideAfter: 8) }
         offerPlan(streamed)
+        offerPaste(streamed)
     }
 
     // MARK: Control
@@ -764,6 +770,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           note: "Pip will look at your screen and type/click for you. Esc stops it.",
                           numbered: false) { [weak self] approved in
             self?.planAnswered(approved, plan: plan, lines: lines, streamed: streamed, target: target)
+        }
+    }
+
+    /// A local answer to a do-request that ends with a PASTE line: the panel shows the first rows and, after
+    /// one Do it, Pip pastes the text into the app the user was in. The PASTE line itself is never shown or spoken.
+    private func offerPaste(_ streamed: StreamedAnswer) {
+        guard !streamed.isOnline, streamed.canPaste, !streamed.looped,
+              let text = ControlProtocol.paste(fromReply: streamed.reply),
+              let target = streamed.target, !target.isTerminated else { return }
+        let rowCount = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        PipLog.info("paste offered rows=\(rowCount) len=\(text.count)")
+        showPastePanel(text, streamed: streamed, target: target)
+    }
+
+    private func showPastePanel(_ text: String, streamed: StreamedAnswer, target: NSRunningApplication) {
+        let name = target.localizedName ?? "the app"
+        controlPanel.show(title: ControlText.clip("Paste this into \(name)?"), lines: ControlText.pasteRows(text),
+                          note: "Pip will paste into the selected cell or field.",
+                          numbered: false) { [weak self] approved in
+            self?.pasteAnswered(approved, text: text, streamed: streamed, target: target)
+        }
+    }
+
+    private func pasteAnswered(_ approved: Bool, text: String, streamed: StreamedAnswer, target: NSRunningApplication) {
+        guard approved else {
+            PipLog.info("paste declined")
+            return
+        }
+        guard Permissions.accessibilityGranted() else {
+            PipLog.info("paste: asking for Accessibility")
+            Permissions.requestAccessibility()
+            if let url = Permissions.accessibilitySettingsURL { NSWorkspace.shared.open(url) }
+            let message = "Allow Pip in System Settings → Privacy & Security → Accessibility, then click Do it."
+            overlay.show(.message(message), hideAfter: 10)
+            speak(message, languageCode: "en")
+            showPastePanel(text, streamed: streamed, target: target)
+            return
+        }
+        guard !target.isTerminated else { return }
+        let rows = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            target.activate()
+            try? await Task.sleep(for: .milliseconds(300))
+            // R18: never paste into a password field; hand back to the user.
+            guard !self.macController.focusedElementIsSecure() else {
+                PipLog.info("paste: secure field, not pasting")
+                let message = "That's a password field. Please type it yourself."
+                self.overlay.show(.message(message), hideAfter: 8)
+                self.speak(message, languageCode: "en")
+                return
+            }
+            PipLog.info("paste rows=\(rows) len=\(text.count)")
+            await self.macController.paste(text)
+            self.overlay.show(.message("Pasted."), hideAfter: 4)
         }
     }
 
@@ -1026,6 +1087,8 @@ private final class StreamedAnswer {
     var hadScreenshot = false
     /// The app in front when the question was asked: where a plan acts.
     var target: NSRunningApplication?
+    /// The question was a do-request answered by the local model, which may end with a PASTE line.
+    var canPaste = false
 
     init(heard: String, language: String, languageCode: String, historyTurns: Int, isOnline: Bool) {
         self.heard = heard

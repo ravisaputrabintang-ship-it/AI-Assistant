@@ -158,6 +158,16 @@ enum ControlChecks {
             expectEqual(ControlText.clip(String(repeating: "y", count: 120)), String(repeating: "y", count: 120), "exactly 120 stays")
         }
 
+        Harness.run("PasteRows") {
+            expectEqual(ControlText.pasteRows("a\tb\nc\td"), ["a | b", "c | d"], "tabs become pipes")
+            expectEqual(ControlText.pasteRows("1\n2\n3\n4\n5"), ["1", "2", "3", "4", "5"], "5 rows, no more line")
+            expectEqual(ControlText.pasteRows("1\n2\n3\n4\n5\n6"), ["1", "2", "3", "4", "5", "\u{2026} and 1 more rows"], "6 rows")
+            expectEqual(ControlText.pasteRows("1\n2\n3\n4\n5\n6\n7\n"), ["1", "2", "3", "4", "5", "\u{2026} and 2 more rows"], "7 rows, trailing newline ignored")
+            expectEqual(ControlText.pasteRows("a\r\nb\r\n"), ["a", "b"], "CRLF and empty trailing line")
+            expectEqual(ControlText.pasteRows(String(repeating: "x", count: 300)).first?.count, 120, "row clipped")
+            expectEqual(ControlText.pasteRows(""), [], "empty")
+        }
+
         Harness.run("KeyCodes") {
             for k in KeyCombo.allowedKeys { expect(MacController.keyCode(for: k) != nil, "key code for \(k)") }
             expect(MacController.keyCode(for: "escape") == 53, "esc is 53")
