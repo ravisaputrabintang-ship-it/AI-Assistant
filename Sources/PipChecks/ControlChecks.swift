@@ -117,6 +117,12 @@ enum ControlChecks {
             expectEqual(run.check(bold, facts: ok), .perform, "plain shortcut")
             expectEqual(run.check(.keys(KeyCombo.parse("cmd+q")!), facts: ok), .askUser("This shortcut can close or delete things: cmd+q"), "risky shortcut")
             expectEqual(run.check(.type("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field")
+            let sec = ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)
+            let pw = ControlDecision.stop("That's a password field. Please type it yourself.")
+            expectEqual(run.check(.keys(KeyCombo.parse("a")!), facts: sec), pw, "secure + keys a")
+            expectEqual(run.check(.keys(KeyCombo.parse("cmd+v")!), facts: sec), pw, "secure + keys cmd+v")
+            expectEqual(run.check(.keys(KeyCombo.parse("tab")!), facts: sec), .perform, "secure + tab")
+            expectEqual(run.check(.keys(KeyCombo.parse("shift+tab")!), facts: sec), .perform, "secure + shift+tab")
             expectEqual(run.check(.paste("x"), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: true, labelAtClick: nil)), .stop("That's a password field. Please type it yourself."), "password field paste")
             expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Send")), .askUser("This looks like a \"Send\" button."), "risky label")
             expectEqual(run.check(.click(1, 1), facts: ControlFacts(frontmostIsTarget: true, focusedIsSecure: false, labelAtClick: "Sender name")), .perform, "whole words only")
@@ -133,6 +139,12 @@ enum ControlChecks {
             var stopped = ControlRun(); stopped.stop()
             expectEqual(stopped.check(.done("x"), facts: ok), .stop("stopped"), "stop wins over everything")
             expectEqual(ControlRun().check(.done("Made the table."), facts: ok), .finish("Made the table."), "done")
+            var c24 = ControlRun(); for i in 0..<24 { c24.recordPerformed(.type("\(i)")) }
+            expectEqual(c24.check(bold, facts: ok), .perform, "24 performed still performs")
+            expectEqual(full.check(.keys(KeyCombo.parse("cmd+q")!), facts: ok), .stop("I reached 25 actions and stopped."), "cap before risky ask")
+            expectEqual(full.check(.done("ok"), facts: ok), .finish("ok"), "done at the cap")
+            expectEqual(ControlRules.riskyShortcuts.count, 11, "risky set complete")
+            expectEqual(ControlRun().check(.keys(KeyCombo.parse("ctrl+cmd+q")!), facts: ok), .askUser("This shortcut can close or delete things: cmd+ctrl+q"), "ctrl+cmd+q")
             expectEqual(ControlRun().check(.ask("Which sheet?"), facts: ok), .askUser("Which sheet?"), "ask")
         }
 

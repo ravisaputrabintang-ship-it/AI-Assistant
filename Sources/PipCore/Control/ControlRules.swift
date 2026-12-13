@@ -69,12 +69,15 @@ public struct ControlRun: Sendable {
     public func check(_ a: ControlAction, facts: ControlFacts) -> ControlDecision {
         if isStopped { return .stop("stopped") }
         if case .done(let summary) = a { return .finish(summary) }
+        if performed >= Self.maxActions { return .stop("I reached \(Self.maxActions) actions and stopped.") }
         if case .ask(let reason) = a { return .askUser(reason) }
         if !facts.frontmostIsTarget { return .askUser("Another app is in front.") }
+        let secureStop = ControlDecision.stop("That's a password field. Please type it yourself.")
         switch a {
         case .type, .paste:
-            if facts.focusedIsSecure { return .stop("That's a password field. Please type it yourself.") }
+            if facts.focusedIsSecure { return secureStop }
         case .keys(let combo):
+            if facts.focusedIsSecure && !Self.isSecureSafe(combo) { return secureStop }
             if ControlRules.riskyShortcuts.contains(combo) {
                 return .askUser("This shortcut can close or delete things: \(combo)")
             }
@@ -85,9 +88,14 @@ public struct ControlRun: Sendable {
         default:
             break
         }
-        if performed >= Self.maxActions { return .stop("I reached \(Self.maxActions) actions and stopped.") }
         if lastTwo.count == 2, lastTwo.allSatisfy({ $0 == a }) { return .askUser("I'm repeating the same step.") }
         return .perform
+    }
+
+    /// Keys that move focus without entering text: tab, escape and arrows (no modifiers), or shift+tab.
+    private static func isSecureSafe(_ c: KeyCombo) -> Bool {
+        if c.modifiers.isEmpty { return ["tab", "escape", "left", "right", "up", "down"].contains(c.key) }
+        return c.modifiers == [.shift] && c.key == "tab"
     }
 
     /// Call after performing an action (also after the user approved an `askUser`).
