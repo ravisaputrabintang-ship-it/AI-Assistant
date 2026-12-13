@@ -56,6 +56,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        if CommandLine.arguments.contains("--control-selftest") {
+            // Manual tool (click-accuracy gate): same shape as --gemini-selftest. Runs, logs, quits.
+            let keyStore = self.keyStore
+            Task { @MainActor in
+                await ControlSelfTest.run(settings: settings, keyStore: keyStore)
+                PipLog.flush()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         // Watches the network path only (sends nothing); each question's brain choice reads it. Its first
         // report (at once) also decides whether the local model is loaded at launch.
         network.start { up in
