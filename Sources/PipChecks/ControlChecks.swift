@@ -231,10 +231,58 @@ enum ControlChecks {
             expectEqual(ControlTurn.stopReason(for: GeminiError.noKey), "gemini-no-key", "no key reason")
             expectEqual(ControlTurn.stopReason(for: URLError(.badURL)), "gemini-unknown", "other error")
 
+            // After Do it on a Pip-check ask: the re-check decides perform / ask once more / stop.
+            let other = "Another app is in front."
+            let delete = "This looks like a \"Delete\" button."
+            let otherStop = ControlAfterApproval.stop(reason: "other-app", message: "The app I was working in isn't in front, so I stopped after 2 actions.")
+            expectEqual(ControlTurn.afterApproval(approved: other, reasked: false, frontmostIsTarget: true,
+                                                  recheck: .askUser(delete), performed: 2),
+                        .ask(delete), "another app approved, then a risky label → ask with the label")
+            expectEqual(ControlTurn.afterApproval(approved: delete, reasked: true, frontmostIsTarget: true,
+                                                  recheck: .askUser(delete), performed: 2),
+                        .perform, "same reason again → perform")
+            expectEqual(ControlTurn.afterApproval(approved: other, reasked: false, frontmostIsTarget: true,
+                                                  recheck: .askUser(other), performed: 2),
+                        .perform, "the approved reason itself → perform")
+            expectEqual(ControlTurn.afterApproval(approved: other, reasked: false, frontmostIsTarget: true,
+                                                  recheck: .stop("That's a password field. Please type it yourself."), performed: 2),
+                        .stop(reason: "check", message: "That's a password field. Please type it yourself."), "re-check stop → stop")
+            expectEqual(ControlTurn.afterApproval(approved: delete, reasked: true, frontmostIsTarget: true,
+                                                  recheck: .askUser("I'm repeating the same step."), performed: 2),
+                        .perform, "second approval, another new ask → perform (no loop)")
+            expectEqual(ControlTurn.afterApproval(approved: delete, reasked: true, frontmostIsTarget: true,
+                                                  recheck: .stop("I reached 25 actions and stopped."), performed: 2),
+                        .stop(reason: "check", message: "I reached 25 actions and stopped."), "second approval, stop still wins")
+            expectEqual(ControlTurn.afterApproval(approved: other, reasked: false, frontmostIsTarget: false,
+                                                  recheck: .askUser(other), performed: 2),
+                        otherStop, "target still not in front → stop")
+            expectEqual(ControlTurn.afterApproval(approved: delete, reasked: true, frontmostIsTarget: false,
+                                                  recheck: .askUser(other), performed: 2),
+                        otherStop, "second approval, frontmost fails again → stop")
+            expectEqual(ControlTurn.afterApproval(approved: "x", reasked: false, frontmostIsTarget: true,
+                                                  recheck: .perform, performed: 0),
+                        .perform, "clean re-check → perform")
+
             // The model's summary is clipped before it is shown or spoken; an empty one says "Done.".
             expectEqual(ControlTurn.summary(""), "Done.", "empty summary")
             expectEqual(ControlTurn.summary("Made the\nheader."), "Made the header.", "summary one line")
             expect(ControlTurn.summary(String(repeating: "z", count: 500)).count == 200, "summary clipped to 200")
+        }
+
+        Harness.run("PasteWait") {
+            // R16: a stop (the run's task cancelled) must not cut the wait after ⌘V short, or the clipboard
+            // would be restored before the app read Pip's text and ⌘V could paste the user's own clipboard.
+            let (elapsed, wasCancelled) = try runBlocking { () -> (Duration, Bool) in
+                let inner = Task { () -> (Duration, Bool) in
+                    let start = ContinuousClock.now
+                    await MacController.sleepIgnoringCancellation(for: .milliseconds(200))
+                    return (ContinuousClock.now - start, Task.isCancelled)
+                }
+                inner.cancel()
+                return await inner.value
+            }
+            expect(wasCancelled, "the waiting task was cancelled")
+            expect(elapsed >= .milliseconds(190), "the wait ran in full while cancelled")
         }
 
         Harness.run("PromptBuilderControl") {

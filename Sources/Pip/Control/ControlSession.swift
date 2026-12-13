@@ -119,17 +119,29 @@ final class ControlSession {
                     approvedReason = ControlText.clip(reason)
                     continue
                 }
-                // Pip's own check asked: on Do it this exact action runs, unless a stop rule now applies
-                // (password field, the cap) or the target app is still not in front.
+                // Pip's own check asked: on Do it the facts are read again. A reason the user hasn't seen yet
+                // (a risky label that was behind "Another app is in front.") gets one more ask; a stop rule or
+                // the target app still not in front stops; otherwise this exact action runs. At most one
+                // extra ask per action (`ControlTurn.afterApproval`), so this can't loop.
                 guard await askUser(reason: reason, pending: action) else { return }
-                let now = facts(for: action, shot: shot)
-                if !now.frontmostIsTarget {
-                    finish(reason: "other-app", message: "The app I was working in isn't in front, so I stopped after \(ControlTurn.actions(run.performed)).")
-                    return
-                }
-                if case .stop(let message) = run.check(action, facts: now) {
-                    finish(reason: "check", message: message)
-                    return
+                var approved = reason
+                var reasked = false
+                recheck: while true {
+                    let now = facts(for: action, shot: shot)
+                    switch ControlTurn.afterApproval(approved: approved, reasked: reasked,
+                                                     frontmostIsTarget: now.frontmostIsTarget,
+                                                     recheck: run.check(action, facts: now),
+                                                     performed: run.performed) {
+                    case .perform:
+                        break recheck
+                    case .ask(let newReason):
+                        approved = newReason
+                        reasked = true
+                        guard await askUser(reason: newReason, pending: action) else { return }
+                    case .stop(let why, let message):
+                        finish(reason: why, message: message)
+                        return
+                    }
                 }
                 await perform(action, shot: shot)
             case .stop(let message):

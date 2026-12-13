@@ -120,14 +120,22 @@ public final class MacController {
     }
 
     /// Clipboard paste: snapshot, set the string, cmd+v, wait 500 ms, restore the snapshot.
+    /// The wait can't be cut short by a stop (R16): restoring before the app has read Pip's text could make
+    /// ⌘V paste the user's own clipboard into the document. A stopped run ends right after the restore.
     public func paste(_ text: String) async {
         let pb = NSPasteboard.general
         let saved = Self.snapshotClipboard()
         pb.clearContents()
         pb.setString(text, forType: .string)
         press(KeyCombo(key: "v", modifiers: [.cmd]))
-        try? await Task.sleep(for: .milliseconds(500))
+        await Self.sleepIgnoringCancellation(for: .milliseconds(500))
         Self.restoreClipboard(saved)
+    }
+
+    /// Sleeps the full `duration` even when the calling task is cancelled: the sleep runs in a detached task,
+    /// which doesn't inherit the caller's cancellation, and awaiting its value waits it out.
+    public nonisolated static func sleepIgnoringCancellation(for duration: Duration) async {
+        await Task.detached { try? await Task.sleep(for: duration) }.value
     }
 
     /// Mouse move, left down, left up at a global top-left point.

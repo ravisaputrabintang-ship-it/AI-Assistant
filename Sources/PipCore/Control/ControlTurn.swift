@@ -1,5 +1,14 @@
 import Foundation
 
+/// What happens to an action after the user clicked Do it on one of Pip's own asks and its facts were read again.
+public enum ControlAfterApproval: Equatable, Sendable {
+    case perform
+    /// A reason the user hasn't seen yet (e.g. a risky label behind "Another app is in front."): ask with it.
+    case ask(String)
+    /// `reason` goes to the log (`control stop reason=…`), `message` is shown and spoken.
+    case stop(reason: String, message: String)
+}
+
 /// Pure decisions for one control run's turns: what the panels show, the retry request after an
 /// unparsable reply, the working bubble's step, and what Pip says when a run ends.
 /// Anything the model or a page wrote goes through `ControlText.clip` here, before a panel or the voice.
@@ -22,6 +31,26 @@ public enum ControlTurn {
         var lines = [ControlText.clip(reason)]
         if let pending { lines.append(ControlText.clip("Next: " + pending.promptDescription)) }
         return lines
+    }
+
+    /// After Do it on a Pip-check ask, with the action's facts read again (`recheck` is `ControlRun.check` on them).
+    /// `ControlRun.check` reports only the first rule that trips, so approving one reason ("Another app is in
+    /// front.") must not approve another the user never saw ("This looks like a "Delete" button.").
+    /// - a stop rule (password field, the cap) → stop;
+    /// - the target app still not in front → stop;
+    /// - an ask with a reason other than `approved` → ask once more with it, unless this action was already
+    ///   asked about a second time (`reasked`): then perform. One new reason per action at most, so no loops;
+    /// - otherwise (no rule trips, or the reason already approved) → perform.
+    /// (`.finish` can't come back here: a `done` action never gets a Pip-check ask.)
+    public static func afterApproval(approved: String, reasked: Bool, frontmostIsTarget: Bool,
+                                     recheck: ControlDecision, performed: Int) -> ControlAfterApproval {
+        if case .stop(let message) = recheck { return .stop(reason: "check", message: message) }
+        guard frontmostIsTarget else {
+            return .stop(reason: "other-app",
+                         message: "The app I was working in isn't in front, so I stopped after \(actions(performed)).")
+        }
+        if case .askUser(let reason) = recheck, reason != approved, !reasked { return .ask(reason) }
+        return .perform
     }
 
     /// The same request again with the bad reply as the model's turn and the one-line note after it.
