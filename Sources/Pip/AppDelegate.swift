@@ -321,7 +321,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 if let t = try recognizer.recognize(clip, preferred: preferred, home: home) {
                     let top = t.topLanguages.map { "\($0.0)=\(String(format: "%.2f", $0.1))" }.joined(separator: " ")
-                    if MadeUpPhraseFilter.isLikelyMadeUp(t.text, rms: rms) {
+                    if MadeUpPhraseFilter.isNonSpeech(t.text) {
+                        PipLog.info("stt dropped non-speech caption chars=\(t.text.count) ms=\(t.ms)")
+                        PipLog.debug("dropped transcript: \(t.text)")
+                    } else if MadeUpPhraseFilter.isLikelyMadeUp(t.text, rms: rms) {
                         PipLog.info("stt dropped likely made-up phrase (rms=\(String(format: "%.4f", rms))) ms=\(t.ms)")
                         PipLog.debug("dropped transcript: \(t.text)")
                     } else {

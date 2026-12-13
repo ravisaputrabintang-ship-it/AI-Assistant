@@ -21,6 +21,33 @@ public enum MadeUpPhraseFilter {
         return phrases.contains(normalize(text))
     }
 
+    /// Whisper writes captions for audio that is not speech: "*Painless music*", "[Music]", "(upbeat music)",
+    /// "♪", or just "-". Pip must not answer those. Seen on this Mac on 2026-12-13 ("*Painless music*", "-").
+    /// Bracketed parts (`*…*`, `[…]`, `(…)`, `♪…♪`, and the fullwidth `（…）`, `［…］`, `【…】`) are removed first;
+    /// a bracket that is never closed stays. The text is non-speech when what remains has no letters and no digits.
+    /// Unlike `isLikelyMadeUp`, the loudness of the clip does not matter.
+    public static func isNonSpeech(_ text: String) -> Bool {
+        var rest = text
+        for pattern in captionPatterns {
+            rest = rest.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        }
+        return !rest.unicodeScalars.contains { isLetterOrDigit($0) }
+    }
+
+    private static let captionPatterns = [
+        "\\*[^*]*\\*", "\\[[^\\]]*\\]", "\\([^)]*\\)", "♪[^♪]*♪", "（[^）]*）", "［[^］]*］", "【[^】]*】",
+    ]
+
+    /// Unicode general categories: any letter (L*) or decimal digit (Nd).
+    private static func isLetterOrDigit(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+            true
+        default:
+            false
+        }
+    }
+
     static func normalize(_ text: String) -> String {
         let drop = CharacterSet.punctuationCharacters.union(.symbols)
         let kept = text.lowercased().unicodeScalars.filter { !drop.contains($0) }

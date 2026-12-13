@@ -71,5 +71,16 @@ enum OverlayChecks {
             expect(!MadeUpPhraseFilter.isLikelyMadeUp("Thank you for the help with this", rms: 0.006), "filterKeepsLongerSentence")
             expect(!MadeUpPhraseFilter.isLikelyMadeUp("What's on my screen now?", rms: 0.007), "filterKeepsRealQuestion")
         }
+
+        Harness.run("NonSpeechCaption") {
+            for t in ["-", "...", "*Painless music*", "[Music]", "(upbeat music)", "♪♪", "♪ la la ♪", "（音楽）",
+                      "[Music] [Applause]", ""] {
+                expect(MadeUpPhraseFilter.isNonSpeech(t), "nonSpeech \(t)")
+            }
+            for t in ["Hello", "1 + 1", "3", "Hello (laughs)", "*sigh* okay", "Terima kasih.",
+                      "What's on my screen?", "Apa di screen saya?", "Hello (laughs"] {
+                expect(!MadeUpPhraseFilter.isNonSpeech(t), "speech \(t)")
+            }
+        }
     }
 }
