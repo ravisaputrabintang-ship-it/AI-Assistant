@@ -150,6 +150,14 @@ enum ControlChecks {
             expectEqual(ControlRun().check(.ask("Which sheet?"), facts: ok), .askUser("Which sheet?"), "ask")
         }
 
+        Harness.run("ControlTextClip") {
+            expectEqual(ControlText.clip("Open the sheet"), "Open the sheet", "short stays")
+            expectEqual(ControlText.clip("a\nb"), "a b", "line break becomes space")
+            let long = ControlText.clip(String(repeating: "x", count: 300))
+            expect(long.count == 120 && long.hasSuffix("…"), "long is cut to 120 with ellipsis")
+            expectEqual(ControlText.clip(String(repeating: "y", count: 120)), String(repeating: "y", count: 120), "exactly 120 stays")
+        }
+
         Harness.run("KeyCodes") {
             for k in KeyCombo.allowedKeys { expect(MacController.keyCode(for: k) != nil, "key code for \(k)") }
             expect(MacController.keyCode(for: "escape") == 53, "esc is 53")

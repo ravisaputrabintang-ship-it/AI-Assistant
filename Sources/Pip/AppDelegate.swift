@@ -77,6 +77,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        if let i = CommandLine.arguments.firstIndex(of: "--panel-demo"), i + 1 < CommandLine.arguments.count {
+            // Manual tool (approval panel look): renders the plan form to a PNG, shows the real panel 15 s, quits.
+            let path = CommandLine.arguments[i + 1]
+            Task { @MainActor [self] in await runPanelDemo(path: path) }
+            return
+        }
+
         // Watches the network path only (sends nothing); each question's brain choice reads it. Its first
         // report (at once) also decides whether the local model is loaded at launch.
         network.start { up in
@@ -221,6 +228,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.overlay.hide()
             PipLog.info("bubble demo: hidden visible=\(self?.overlay.isVisible ?? true)")
         }
+    }
+
+    private let demoPanel = ApprovalPanelController()
+
+    /// Development aid (`open -n build/Pip.app --args --panel-demo <png path>`).
+    @MainActor private func runPanelDemo(path: String) async {
+        let title = "Monthly budget template"
+        let steps = ["Open the Monthly budget template in Google Sheets",
+                     "Type the income and rent rows into column A",
+                     "Fill in the totals with a formula",
+                     "Check the numbers add up"]
+        let note = "Nothing happens until you click Do it. Esc stops at any time."
+        PipLog.info("panel-demo render=\(ApprovalPanelController.renderPNG(title: title, lines: steps, note: note, to: path))")
+        let result = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            demoPanel.show(title: title, lines: steps, note: note, timeout: 15) { c.resume(returning: $0) }
+        }
+        PipLog.info("panel-demo result=\(result)")
+        PipLog.flush()
+        NSApp.terminate(nil)
     }
 
     // MARK: Speech-to-text

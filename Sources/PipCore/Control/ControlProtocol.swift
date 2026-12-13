@@ -240,6 +240,15 @@ public enum TypingChunk: Equatable, Sendable {
 }
 
 public enum ControlText {
+    /// One line for the approval panel: line breaks become spaces, and anything longer than `limit`
+    /// characters ends in "…" (so model or page text can't blow the panel up).
+    public static func clip(_ s: String, limit: Int = 120) -> String {
+        let flat = s.split(whereSeparator: \.isNewline).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard flat.count > limit else { return flat }
+        return String(flat.prefix(limit - 1)) + "…"
+    }
+
     /// Splits text for typing: a line break becomes a Return press, a tab a Tab press, the rest stays text.
     public static func typingChunks(_ s: String) -> [TypingChunk] {
         var out: [TypingChunk] = []

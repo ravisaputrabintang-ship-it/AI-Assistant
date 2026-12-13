@@ -12,6 +12,8 @@ enum BubblePhase: Equatable {
     /// `brain` is "online" or "local": which model is answering.
     case answer(text: String, language: String, heard: String, brain: String)
     case message(String)
+    /// A control run in progress: step `step` of `total`.
+    case working(step: Int, total: Int, label: String)
 }
 
 final class BubbleModel: ObservableObject {
@@ -53,6 +55,7 @@ struct BubbleView: View {
         case .thinking, .looking: ProgressView().controlSize(.small)
         case .answer: Image(systemName: "sparkles").foregroundStyle(.purple)
         case .message: Image(systemName: "info.circle").foregroundStyle(.secondary)
+        case .working: Image(systemName: "gearshape").foregroundStyle(.orange)
         }
     }
 
@@ -86,6 +89,9 @@ struct BubbleView: View {
             }
         case .message(let text):
             Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+        case .working(let step, let total, let label):
+            Text("Step \(step) of \(total) · \(ControlText.clip(label, limit: 60)) · Esc to stop")
+                .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
