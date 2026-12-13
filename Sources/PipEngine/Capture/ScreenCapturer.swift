@@ -14,8 +14,13 @@ public enum ScreenCapturer {
     /// Captures the display under the mouse, downscaled to 1024 px on the longest side, without the
     /// cursor and without Pip's own windows. Saved to `debugDir` only when it is given (debug mode).
     public static func captureDisplayUnderCursor(excludingBundleID: String, debugDir: URL?) async throws -> Screenshot {
-        let started = ContinuousClock.now
         let cursor = CGEvent(source: nil)?.location ?? .zero
+        return try await captureDisplay(containing: cursor, excludingBundleID: excludingBundleID, debugDir: debugDir)
+    }
+
+    /// Same capture for the display that contains `point` (global top-left points); the main display if none does.
+    public static func captureDisplay(containing cursor: CGPoint, excludingBundleID: String, debugDir: URL?) async throws -> Screenshot {
+        let started = ContinuousClock.now
         let content = try await SCShareableContent.current
         let bounds = content.displays.map { CGDisplayBounds($0.displayID) }
         let index = CaptureMath.displayIndex(containing: cursor, displays: bounds)

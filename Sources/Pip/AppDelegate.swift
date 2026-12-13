@@ -67,6 +67,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        if CommandLine.arguments.contains("--control-probe") {
+            // Manual tool (Accessibility / stop-watcher probe): same shape as --control-selftest. Runs, logs, quits.
+            Task { @MainActor in
+                await ControlProbe.run()
+                PipLog.flush()
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         // Watches the network path only (sends nothing); each question's brain choice reads it. Its first
         // report (at once) also decides whether the local model is loaded at launch.
         network.start { up in

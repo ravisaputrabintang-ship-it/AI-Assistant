@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import PipCore
+import PipEngine
 
 enum ControlChecks {
     static func run() {
@@ -146,6 +148,26 @@ enum ControlChecks {
             expectEqual(ControlRules.riskyShortcuts.count, 11, "risky set complete")
             expectEqual(ControlRun().check(.keys(KeyCombo.parse("ctrl+cmd+q")!), facts: ok), .askUser("This shortcut can close or delete things: cmd+ctrl+q"), "ctrl+cmd+q")
             expectEqual(ControlRun().check(.ask("Which sheet?"), facts: ok), .askUser("Which sheet?"), "ask")
+        }
+
+        Harness.run("KeyCodes") {
+            for k in KeyCombo.allowedKeys { expect(MacController.keyCode(for: k) != nil, "key code for \(k)") }
+            expect(MacController.keyCode(for: "escape") == 53, "esc is 53")
+        }
+
+        Harness.run("Pasteboard") {
+            let pb = NSPasteboard(name: NSPasteboard.Name("pip-checks-\(UUID().uuidString)"))
+            pb.clearContents()
+            let item = NSPasteboardItem()
+            item.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+            item.setString("<b>hi</b>", forType: .html)
+            pb.writeObjects([item])
+            let snap = MacController.snapshot(pb)
+            pb.clearContents(); pb.setString("temporary", forType: .string)
+            MacController.restore(snap, to: pb)
+            expect(pb.data(forType: .png) == Data([0x89, 0x50, 0x4E, 0x47]) && pb.string(forType: .html) == "<b>hi</b>", "image and rich text come back")
+            expect(pb.string(forType: .string) == nil, "temporary text gone")
+            pb.releaseGlobally()
         }
 
         Harness.run("PromptBuilderControl") {

@@ -1,3 +1,4 @@
+import ApplicationServices
 import AVFoundation
 import Foundation
 import CoreGraphics
@@ -32,4 +33,17 @@ public enum Permissions {
     /// System Settings → Privacy & Security → Screen & System Audio Recording.
     public static let screenRecordingSettingsURL =
         URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+
+    public static func accessibilityGranted() -> Bool { AXIsProcessTrusted() }
+
+    /// Shows the system Accessibility prompt (it points the user at System Settings). Returns whether it is already granted.
+    @discardableResult
+    public static func requestAccessibility() -> Bool {
+        // The literal is kAXTrustedCheckOptionPrompt; the C global is not concurrency-safe to reference in Swift 6.
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    /// System Settings → Privacy & Security → Accessibility.
+    public static let accessibilitySettingsURL =
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
 }
