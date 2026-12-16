@@ -11,26 +11,42 @@ public struct ThinkingSetting: Sendable {
     }
 }
 
-/// Pure encoding and parsing for Gemini's streamGenerateContent API. No networking.
+/// Events yielded from a streamed Gemini response (text tokens and/or native function calls).
+public enum GeminiStreamEvent: Equatable, Sendable {
+    case text(String)
+    case functionCall(ToolCall)
+}
+
+/// Pure encoding and parsing for Gemini's streamGenerateContent & Interactions Neural TTS APIs. No networking.
 public enum GeminiProtocol {
     public static let outputCap = 1024
+    public static let toolOutputCap = 2048
 
     /// No thinking field is sent, so the model default applies (minimal on flash-lite). Sending "minimal" would
     /// error on gemini-3.8-flash if the model setting is changed. Measured 12/12.
     public static let defaultThinking: ThinkingSetting? = nil
 
-    /// Builds the JSON request body from Pip's chat messages.
+    /// Builds the JSON request body from Pip's chat messages (classic call, no tools).
     public static func body(messages: [ChatMessage], thinking: ThinkingSetting?) throws -> Data {
+        try bodyWithTools(messages: messages, thinking: thinking, functionDeclarations: nil,
+                          enableGoogleSearch: false, maxOutputTokens: outputCap)
+    }
+
+    /// Builds a JSON request body supporting native Gemini Function Calling, multi-turn function responses,
+    /// and optional Google Search Grounding.
+    public static func bodyWithTools(messages: [ChatMessage],
+                                     thinking: ThinkingSetting?,
+                                     functionDeclarations: [[String: Any]]? = nil,
+                                     enableGoogleSearch: Bool = false,
+                                     extraTurns: [[String: Any]] = [],
+                                     maxOutputTokens: Int = toolOutputCap) throws -> Data {
         var root: [String: Any] = [:]
         var contents: [[String: Any]] = []
-        var sawSystem = false
+        var systemParts: [String] = []
 
         for m in messages {
             if m.role == "system" {
-                if !sawSystem {
-                    sawSystem = true
-                    if !m.content.isEmpty { root["systemInstruction"] = ["parts": [["text": m.content]]] }
-                }
+                if !m.content.isEmpty { systemParts.append(m.content) }
                 continue
             }
             var parts: [[String: Any]] = (m.images ?? []).map {
@@ -40,14 +56,51 @@ public enum GeminiProtocol {
             if parts.isEmpty { continue }
             contents.append(["role": m.role == "assistant" ? "model" : "user", "parts": parts])
         }
+        contents.append(contentsOf: extraTurns)
+
+        if !systemParts.isEmpty {
+            root["systemInstruction"] = ["parts": [["text": systemParts.joined(separator: "\n\n")]]]
+        }
         root["contents"] = contents
 
-        var config: [String: Any] = ["maxOutputTokens": outputCap]
+        var tools: [[String: Any]] = []
+        if let decls = functionDeclarations, !decls.isEmpty {
+            tools.append(["functionDeclarations": decls])
+        }
+        if enableGoogleSearch {
+            tools.append(["google_search": [String: Any]()])
+        }
+        if !tools.isEmpty {
+            root["tools"] = tools
+        }
+
+        var config: [String: Any] = ["maxOutputTokens": maxOutputTokens]
         if let t = thinking, let first = t.fieldPath.first {
             config[first] = nested(Array(t.fieldPath.dropFirst()), t.value)
         }
         root["generationConfig"] = config
         return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    /// Encodes a model functionCall turn + user functionResponse turn to continue a tool loop.
+    public static func toolTurnPair(call: ToolCall, result: ToolExecutionResult) -> [[String: Any]] {
+        let argsObj = call.decodeArguments()
+        let responseObj: Any = (try? JSONSerialization.jsonObject(with: Data(result.outputJSON.utf8)))
+            ?? ["result": result.summary, "ok": result.succeeded]
+        return [
+            [
+                "role": "model",
+                "parts": [
+                    ["functionCall": ["name": call.name, "args": argsObj]]
+                ],
+            ],
+            [
+                "role": "user",
+                "parts": [
+                    ["functionResponse": ["name": call.name, "response": responseObj]]
+                ],
+            ],
+        ]
     }
 
     private static func nested(_ path: [String], _ value: String) -> Any {
@@ -57,12 +110,35 @@ public enum GeminiProtocol {
 
     /// The text of `candidates[0].content.parts[]` joined; nil when there is none.
     public static func text(fromEvent json: Data) -> String? {
+        let texts = events(fromEvent: json).compactMap { ev -> String? in
+            if case .text(let s) = ev { return s }
+            return nil
+        }
+        let joined = texts.joined()
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// Parses both streamed text chunks and structured `functionCall` parts from one SSE payload.
+    public static func events(fromEvent json: Data) -> [GeminiStreamEvent] {
         guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
               let candidates = root["candidates"] as? [[String: Any]],
               let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]] else { return nil }
-        let joined = parts.compactMap { $0["text"] as? String }.joined()
-        return joined.isEmpty ? nil : joined
+              let parts = content["parts"] as? [[String: Any]] else { return [] }
+        var out: [GeminiStreamEvent] = []
+        for part in parts {
+            if let text = part["text"] as? String, !text.isEmpty {
+                out.append(.text(text))
+            }
+            if let fc = part["functionCall"] as? [String: Any],
+               let name = fc["name"] as? String, !name.isEmpty {
+                let args = fc["args"] ?? [String: Any]()
+                let argsData = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data("{}".utf8)
+                let argsJSON = String(decoding: argsData, as: UTF8.self)
+                let id = (fc["id"] as? String) ?? UUID().uuidString
+                out.append(.functionCall(ToolCall(id: id, name: name, argumentsJSON: argsJSON)))
+            }
+        }
+        return out
     }
 
     /// `error.status` from an error response body, e.g. "RESOURCE_EXHAUSTED".
@@ -70,6 +146,46 @@ public enum GeminiProtocol {
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let error = root["error"] as? [String: Any] else { return nil }
         return error["status"] as? String
+    }
+}
+
+/// Pure encoding & SSE chunk parsing for Gemini 3.8 Flash-Lite Neural TTS via `/v1beta/interactions`.
+/// Streaming returns headerless 24 kHz mono 16-bit signed little-endian PCM (`audio/l16`).
+public enum GeminiTTSProtocol {
+    public static let sampleRate: Double = 24_000
+    public static let defaultModel = "gemini-3.8-flash-lite-tts"
+
+    public static func requestBody(text: String, voice: String = "Kore", style: String? = nil,
+                                   model: String = defaultModel) throws -> Data {
+        var contentItem: [String: Any] = ["type": "text", "text": text]
+        if let style, !style.isEmpty {
+            contentItem["annotations"] = [["type": "speech_metadata", "style": style]]
+        }
+        let payload: [String: Any] = [
+            "model": model,
+            "input": [[
+                "type": "user_input",
+                "content": [contentItem],
+            ]],
+            "response_format": ["type": "audio"],
+            "generation_config": [
+                "speech_config": [["voice": voice]],
+            ],
+            "stream": true,
+        ]
+        return try JSONSerialization.data(withJSONObject: payload)
+    }
+
+    /// Extracts raw PCM bytes from a streaming Interactions SSE JSON event (`step.delta` -> `delta.type == "audio"`).
+    public static func audioChunk(fromEvent json: Data) -> Data? {
+        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return nil }
+        if let delta = root["delta"] as? [String: Any],
+           (delta["type"] as? String) == "audio",
+           let b64 = delta["data"] as? String,
+           let pcm = Data(base64Encoded: b64), !pcm.isEmpty {
+            return pcm
+        }
+        return nil
     }
 }
 

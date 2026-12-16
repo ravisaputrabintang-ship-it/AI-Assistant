@@ -21,13 +21,13 @@ enum CoreChecks {
             expectEqual(settings.debugMode, false, "settingsDefaults debugMode")
             expectEqual(settings.model, "qwen3-vl:2b-instruct", "settingsDefaults model")
             expectEqual(settings.preferredLanguages, ["en", "id", "ja"], "settingsDefaults languages")
-            expectEqual(settings.hotkey, .optionSpace, "settingsDefaults hotkey")
+            expectEqual(settings.hotkey, .controlOptionSpace, "settingsDefaults hotkey")
 
             settings.preferredLanguages = ["en", "ja"]
-            settings.hotkey = .controlOptionSpace
+            settings.hotkey = .optionSpace
             let reread = PipSettings(defaults: defaults)
             expectEqual(reread.preferredLanguages, ["en", "ja"], "settingsRoundTrip languages")
-            expectEqual(reread.hotkey, .controlOptionSpace, "settingsRoundTrip hotkey")
+            expectEqual(reread.hotkey, .optionSpace, "settingsRoundTrip hotkey")
         }
 
         Harness.run("PipSettings online") {

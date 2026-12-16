@@ -2,26 +2,20 @@ import AppKit
 import Carbon.HIToolbox
 import PipCore
 import PipEngine
+import PipUI
 
-/// One approved plan carried out on screen: screenshot → Gemini picks one action → Pip's own rules
-/// check it → Pip performs it → repeat, until done, an ask the user declines, or a stop.
-///
-/// Stops (Esc, Pip's hotkey, a key or click of the user's, Cancel, internet off, a Gemini error) all go
-/// through `end`, which marks the run stopped, cancels the loop task (that also cancels the Gemini request
-/// in flight and the typing in progress), removes the stop watcher, closes a panel that is up and calls
-/// `onEnd` once. The loop re-checks `run.isStopped` after every await, so nothing is performed or logged
-/// as an action after a stop. Logs never hold typed or pasted text, the screenshot or the key.
+/// One approved multi-step plan carried out on screen using off-main-thread Accessibility checks,
+/// Gemini vision + keyboard-first actions, and `StopWatcher` takeover protection.
 @MainActor
 final class ControlSession {
-    nonisolated static let settle: Duration = .milliseconds(700)
+    nonisolated static let settle: Duration = .milliseconds(550)
     nonisolated static let requestTimeout: Duration = .seconds(30)
     nonisolated static let quotaWait: Duration = .seconds(15)
-    /// After bringing the target app back to the front, before acting in it.
     nonisolated static let activateWait: Duration = .milliseconds(300)
 
     private let plan: ControlPlan
     private let languageName: String
-    private let target: NSRunningApplication
+    private var target: NSRunningApplication
     private let gemini: GeminiClient
     private let controller: MacController
     private let watcher: StopWatcher
@@ -36,11 +30,8 @@ final class ControlSession {
     private var loopTask: Task<Void, Never>?
     private var started = false
     private var ended = false
-    /// promptDescription of every performed action, for the model's "Done so far" list.
     private var done: [String] = []
-    /// A model `ask` the user approved; goes into the next request only.
     private var approvedReason: String?
-    /// A point on the display the target app's front window was on at the start; fixed for the run.
     private var anchor: CGPoint = .zero
 
     init(plan: ControlPlan, languageName: String, target: NSRunningApplication, gemini: GeminiClient,
@@ -75,20 +66,21 @@ final class ControlSession {
         }
         PipLog.info("control start steps=\(plan.steps.count)")
         target.activate()
-        let manual = controller.enableAccessibility(pid: target.processIdentifier)
-        PipLog.info("control manualAX app=\(target.bundleIdentifier ?? "-") result=\(manual.rawValue)")
-        anchor = controller.frontWindowCenter(pid: target.processIdentifier) ?? CGEvent(source: nil)?.location ?? .zero
-        loopTask = Task { [weak self] in await self?.loop() }
+        loopTask = Task { [weak self] in
+            guard let self else { return }
+            let manual = await self.controller.enableAccessibilityAsync(pid: self.target.processIdentifier)
+            PipLog.info("control manualAX app=\(self.target.bundleIdentifier ?? "-") result=\(manual.rawValue)")
+            self.anchor = await self.controller.frontWindowCenterAsync(pid: self.target.processIdentifier)
+                ?? CGEvent(source: nil)?.location ?? .zero
+            await self.loop()
+        }
     }
 
-    /// A stop from outside the loop: the stop watcher, the hotkey, Cancel, internet off, offline.
     func stop(_ reason: String) {
         guard isRunning else { return }
         PipLog.info("control stop reason=\(reason) actions=\(run.performed)")
         end(ControlTurn.stopMessage(reason: reason, performed: run.performed))
     }
-
-    // MARK: Loop
 
     private func loop() async {
         try? await Task.sleep(for: Self.activateWait)
@@ -111,31 +103,26 @@ final class ControlSession {
             approvedReason = nil
             guard let action = await nextAction(base), !run.isStopped else { return }
 
-            switch run.check(action, facts: facts(for: action, shot: shot)) {
+            let currentFacts = await facts(for: action, shot: shot)
+            switch run.check(action, facts: currentFacts) {
             case .perform:
                 await perform(action, shot: shot)
             case .askUser(let reason):
                 if case .ask = action {
-                    // The model asked: on Do it the next request says the user approved this reason.
                     guard await askUser(reason: reason, pending: nil) else { return }
                     approvedReason = ControlText.clip(reason)
                     continue
                 }
-                // Pip's own check asked: on Do it the facts are read again. A reason the user hasn't seen yet
-                // (a risky label that was behind "Another app is in front.") gets one more ask; a stop rule or
-                // the target app still not in front stops; otherwise this exact action runs. At most one
-                // extra ask per action (`ControlTurn.afterApproval`), so this can't loop.
                 guard await askUser(reason: reason, pending: action) else { return }
                 var approved = reason
                 var reasked = false
                 recheck: while true {
-                    let now = facts(for: action, shot: shot)
+                    let now = await facts(for: action, shot: shot)
                     switch ControlTurn.afterApproval(approved: approved, reasked: reasked,
                                                      frontmostIsTarget: now.frontmostIsTarget,
                                                      recheck: run.check(action, facts: now),
                                                      performed: run.performed) {
-                    case .perform:
-                        break recheck
+                    case .perform: break recheck
                     case .ask(let newReason):
                         approved = newReason
                         reasked = true
@@ -164,8 +151,6 @@ final class ControlSession {
         overlay.show(.working(step: w.step, total: plan.steps.count, label: w.label))
     }
 
-    /// Asks Gemini for the next action: one wait-and-retry on the free-tier limit, one retry with
-    /// "Reply with one JSON object only." on an unparsable reply. Nil when the run has ended (or was stopped).
     private func nextAction(_ base: [ChatMessage]) async -> ControlAction? {
         var messages = base
         var waitedForQuota = false
@@ -179,7 +164,6 @@ final class ControlSession {
                 let reason = ControlTurn.stopReason(for: error)
                 if reason == "quota", !waitedForQuota {
                     waitedForQuota = true
-                    PipLog.info("control quota wait \(Self.quotaWait.components.seconds)s step=\(run.performed + 1)")
                     overlay.show(.message("Waiting for Gemini's free limit…"))
                     try? await Task.sleep(for: Self.quotaWait)
                     guard !run.isStopped else { return nil }
@@ -191,7 +175,6 @@ final class ControlSession {
             }
             guard !run.isStopped else { return nil }
             if let action = ControlProtocol.action(fromReply: reply) { return action }
-            PipLog.info("control unparsable reply len=\(reply.count) step=\(run.performed + 1) retried=\(retriedParse)")
             if retriedParse {
                 finish(reason: "unparsable", message: "I couldn't understand the next step.")
                 return nil
@@ -201,8 +184,6 @@ final class ControlSession {
         }
     }
 
-    /// The whole reply (the stream joined), or `GeminiError.failure(.timeout)` after `requestTimeout`.
-    /// Cancelling the calling task cancels the request.
     nonisolated private static func request(_ gemini: GeminiClient, _ messages: [ChatMessage]) async throws -> String {
         try await withThrowingTaskGroup(of: String.self) { group in
             group.addTask {
@@ -221,17 +202,15 @@ final class ControlSession {
         }
     }
 
-    /// What Pip sees just before an action: the front app, a password field for anything that types,
-    /// the label under a click point (mapped through the screenshot's display bounds).
-    private func facts(for action: ControlAction, shot: Screenshot) -> ControlFacts {
+    private func facts(for action: ControlAction, shot: Screenshot) async -> ControlFacts {
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier
         var focus = FocusSecurity.notSecure
         var label: String?
         switch action {
         case .type, .paste, .keys:
-            focus = controller.focusSecurity()
+            focus = await controller.focusSecurityAsync()
         case .click(let a, let b, _):
-            label = controller.label(at: screenPoint(a, b, shot))
+            label = await controller.labelAsync(at: screenPoint(a, b, shot))
         default:
             break
         }
@@ -242,8 +221,6 @@ final class ControlSession {
         ControlPoint.screenPoint((a, b), order: ControlPoint.order, displayBounds: shot.displayBounds)
     }
 
-    /// Counts and logs the action, then performs it. The log line comes first with no await in between,
-    /// so an action is never logged after a stop; typing in progress ends when the loop task is cancelled.
     private func perform(_ action: ControlAction, shot: Screenshot) async {
         guard !run.isStopped else { return }
         switch action {
@@ -257,7 +234,6 @@ final class ControlSession {
         case .keys(let combo):
             PipLog.info("control action #\(n) \(action.logDescription)")
             if combo.key == "escape", combo.modifiers.isEmpty {
-                // Pip's own Esc must reach the app, not stop the run: the watcher lets go of Esc around it.
                 await watcher.releasingEsc { controller.press(combo) }
             } else {
                 controller.press(combo)
@@ -267,7 +243,7 @@ final class ControlSession {
             await controller.type(text)
         case .paste(let text):
             PipLog.info("control action #\(n) \(action.logDescription)")
-            await controller.paste(text)   // restores the clipboard itself, also when cut short
+            await controller.paste(text)
         case .click(let a, let b, _):
             let p = screenPoint(a, b, shot)
             PipLog.info("control action #\(n) \(action.logDescription) at=(\(Int(p.x.rounded())),\(Int(p.y.rounded())))")
@@ -280,24 +256,15 @@ final class ControlSession {
         }
     }
 
-    // MARK: Asking again
-
-    /// Shows the panel with the reason (spoken too). The stop watcher is off while it is up, so clicking
-    /// Do it doesn't count as the user taking over; Esc on the panel means Cancel. On Do it: the watcher
-    /// comes back and the target app is brought to the front. False when the run ended.
     private func askUser(reason: String, pending: ControlAction?) async -> Bool {
         watcher.stop()
-        PipLog.info("control ask by=\(pending == nil ? "model" : "check") step=\(run.performed + 1)")
         speak(ControlText.clip(reason))
         let approved = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
             panel.show(title: "Pip needs your OK", lines: ControlTurn.askLines(reason: reason, pending: pending),
                        note: "Do it continues. Cancel stops.", numbered: false) { c.resume(returning: $0) }
         }
         guard !run.isStopped else { return false }
-        guard approved else {
-            stop("cancelled")
-            return false
-        }
+        guard approved else { stop("cancelled"); return false }
         guard startWatcher() else {
             finish(reason: "no-stop-watcher", message: "I can't watch for the stop key anymore, so I stopped after \(ControlTurn.actions(run.performed)).")
             return false
@@ -311,9 +278,6 @@ final class ControlSession {
         watcher.start { [weak self] reason in self?.stop(reason) }
     }
 
-    // MARK: Ending
-
-    /// An end decided inside the loop (a rule, an error): logs the reason, then ends with `message`.
     private func finish(reason: String, message: String) {
         guard isRunning else { return }
         PipLog.info("control stop reason=\(reason) actions=\(run.performed)")
@@ -326,7 +290,7 @@ final class ControlSession {
         run.stop()
         loopTask?.cancel()
         watcher.stop()
-        panel.close()   // an ask still up answers No; `ended` keeps that from ending twice
+        panel.close()
         onEnd(message)
     }
 }

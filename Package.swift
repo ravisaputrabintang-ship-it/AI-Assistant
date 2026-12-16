@@ -1,55 +1,94 @@
 // swift-tools-version:6.0
-// Pip: builds with the Command Line Tools alone (`swift build`, `swift run PipChecks`).
-// scripts/build-app.sh wraps the Pip executable into build/Pip.app.
+// Pip: 100% Swift 6 strict concurrency modular workspace.
+// Builds with Command Line Tools alone (`swift build`, `swift run PipChecks`).
+// `scripts/build-app.sh` wraps Pip into standalone `build/Pip.app` with embedded dylibs.
+import Foundation
 import PackageDescription
 
-// `pkg-config` isn't installed on the build machine (whisper.pc exists but the
-// tool to read it doesn't), so CWhisper points at Homebrew's paths directly
-// instead of relying on pkgConfig. If Homebrew ever moves off /opt/homebrew
-// (e.g. an Intel Mac, prefix /usr/local), change this and Sources/CWhisper/module.modulemap.
-let homebrewLib = "/opt/homebrew/lib"
+// Resolve Homebrew / bundled whisper lib prefix dynamically (env override -> ARM64 Homebrew -> Intel Homebrew).
+let whisperPrefix: String = {
+    if let env = ProcessInfo.processInfo.environment["WHISPER_PREFIX"], !env.isEmpty {
+        return env
+    }
+    let fm = FileManager.default
+    if fm.fileExists(atPath: "/opt/homebrew/lib/libwhisper.dylib") {
+        return "/opt/homebrew"
+    }
+    if fm.fileExists(atPath: "/usr/local/lib/libwhisper.dylib") {
+        return "/usr/local"
+    }
+    return "/opt/homebrew"
+}()
+
+let homebrewLib = "\(whisperPrefix)/lib"
 
 let package = Package(
     name: "Pip",
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "PipCore", targets: ["PipCore"]),
+        .library(name: "PipServices", targets: ["PipServices"]),
+        .library(name: "PipPlatformMac", targets: ["PipPlatformMac"]),
+        .library(name: "PipUI", targets: ["PipUI"]),
         .library(name: "PipEngine", targets: ["PipEngine"]),
         .executable(name: "Pip", targets: ["Pip"]),
         .executable(name: "PipChecks", targets: ["PipChecks"]),
         .executable(name: "pipctl", targets: ["pipctl"]),
     ],
     targets: [
-        // Pure logic, no hardware. Swift 6 language mode.
-        .target(name: "PipCore"),
-        // Thin system-library wrapper around Homebrew's libwhisper (whisper.cpp 1.9.6).
-        .systemLibrary(name: "CWhisper"),
-        // Audio, whisper, capture, Ollama client, TTS, logging.
+        // Portable C11 atomics for lock-free realtime audio ring buffers.
+        .target(name: "CPipAtomics"),
+
+        // Pure portable domain logic — zero AppKit/AVFoundation/Carbon/AX imports. Swift 6.
         .target(
-            name: "PipEngine",
+            name: "PipCore",
+            dependencies: ["CPipAtomics"]
+        ),
+
+        // System-library bridge around libwhisper + libggml (whisper.cpp).
+        .systemLibrary(name: "CWhisper"),
+
+        // Platform-neutral async services (Gemini FC/Neural TTS, Ollama, Weather, Location, VAD/Whisper, WakeWord, Companion RPC, Rotating Logs). Swift 6.
+        .target(
+            name: "PipServices",
             dependencies: ["PipCore", "CWhisper"],
-            swiftSettings: [
-                .swiftLanguageMode(.v5),
-            ],
             linkerSettings: [.unsafeFlags(["-L\(homebrewLib)"])]
         ),
-        // The menu-bar app.
+
+        // macOS hardware & OS driver layer (CoreAudio/AEC, ScreenCaptureKit, AccessibilityActor, TextInjector, MacAutomationDriver, CoreLocation, Keychain, SystemTTS). Swift 6.
+        .target(
+            name: "PipPlatformMac",
+            dependencies: ["PipCore", "PipServices"]
+        ),
+
+        // Compatibility umbrella re-exporting PipCore + PipServices + PipPlatformMac. Swift 6.
+        .target(
+            name: "PipEngine",
+            dependencies: ["PipCore", "PipServices", "PipPlatformMac"]
+        ),
+
+        // Standalone Control Center Desktop UI + Stationary Anchored Output Panel + Approval Panel. Swift 6.
+        .target(
+            name: "PipUI",
+            dependencies: ["PipCore", "PipServices", "PipPlatformMac"]
+        ),
+
+        // Thin macOS executable shell (AppDelegate, PipCoordinator, DiagnosticsRunner). Swift 6.
         .executableTarget(
             name: "Pip",
-            dependencies: ["PipEngine"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["PipCore", "PipServices", "PipPlatformMac", "PipEngine", "PipUI"]
         ),
-        // Assertion runner (swift test needs Xcode; see PLAN.md R13).
+
+        // Fast deterministic logic & contract verification suite (`swift run PipChecks`). Swift 6.
         .executableTarget(
             name: "PipChecks",
-            dependencies: ["PipEngine"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["PipCore", "PipServices", "PipPlatformMac", "PipEngine", "PipUI"]
         ),
-        // Headless CLI for testing PipEngine from the command line.
+
+        // Headless developer CLI (`swift run pipctl ...`). Swift 6.
         .executableTarget(
             name: "pipctl",
-            dependencies: ["PipEngine"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["PipCore", "PipServices", "PipPlatformMac", "PipEngine"]
         ),
     ]
 )

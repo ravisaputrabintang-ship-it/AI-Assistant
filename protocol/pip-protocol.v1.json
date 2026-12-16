@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PipProtocol v1 — Cross-Platform Desktop & Mobile Companion RPC",
+  "version": 1,
+  "discovery": {
+    "bonjourServiceType": "_pip-companion._tcp",
+    "defaultPort": 47821,
+    "pairingURIFormat": "pip://pair?v=1&host=<hostname>&port=<port>&token=<hex32>"
+  },
+  "envelope": {
+    "type": "object",
+    "required": ["version", "id", "type", "payload"],
+    "properties": {
+      "version": { "type": "integer", "const": 1 },
+      "id": { "type": "string", "format": "uuid" },
+      "type": {
+        "type": "string",
+        "enum": [
+          "auth",
+          "command",
+          "audio_chunk",
+          "status",
+          "approval_request",
+          "approval_response",
+          "stop",
+          "ping"
+        ]
+      },
+      "payload": {
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
+    }
+  },
+  "tools": [
+    "get_weather",
+    "get_current_location",
+    "open_app",
+    "open_url",
+    "open_settings",
+    "focus_window",
+    "system_control",
+    "inject_text",
+    "read_selected_text",
+    "inspect_active_ui",
+    "capture_screen",
+    "ui_move_mouse",
+    "ui_click",
+    "ui_double_click",
+    "ui_right_click",
+    "ui_drag",
+    "ui_type",
+    "ui_keys",
+    "ui_scroll",
+    "point_at",
+    "wait",
+    "request_confirmation"
+  ],
+  "executionTiers": {
+    "tier0_read_only": "Always execute immediately without confirmation",
+    "tier1_safe_direct": "Execute immediately in Direct & Balanced modes",
+    "tier2_stateful_ui": "Execute immediately in Direct mode with Esc/takeover kill-switch; confirm in Balanced/Strict",
+    "tier3_hard_gated": "Always require explicit user confirmation or hard-block (passwords, send, delete, buy, quit)"
+  }
+}

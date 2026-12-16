@@ -1,23 +1,40 @@
 import Foundation
+import os
 import PipCore
 import PipEngine
 
-/// Stands in for Ollama inside URLSession, so the client is tested without any network.
-final class StubURLProtocol: URLProtocol {
-    enum Behavior {
+/// Stands in for HTTP endpoints inside URLSession, so clients are tested deterministically without any network.
+final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+    enum Behavior: Sendable {
         case chunks([String], status: Int = 200, thenError: URLError.Code? = nil)
         case fail(URLError.Code)
     }
-    static var behavior: Behavior = .chunks([])
-    static var requestCount = 0
+
+    private struct State: Sendable {
+        var behavior: Behavior = .chunks([])
+        var requestCount = 0
+    }
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    static var behavior: Behavior {
+        get { state.withLock { $0.behavior } }
+        set { state.withLock { $0.behavior = newValue } }
+    }
+    static var requestCount: Int {
+        get { state.withLock { $0.requestCount } }
+        set { state.withLock { $0.requestCount = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
     override func startLoading() {
-        Self.requestCount += 1
-        switch Self.behavior {
+        let currentBehavior = Self.state.withLock { s -> Behavior in
+            s.requestCount += 1
+            return s.behavior
+        }
+        switch currentBehavior {
         case .fail(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
         case .chunks(let chunks, let status, let thenError):
@@ -26,9 +43,6 @@ final class StubURLProtocol: URLProtocol {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             for c in chunks { client?.urlProtocol(self, didLoad: Data(c.utf8)) }
             if let thenError {
-                // Fail a moment later, like a real dropped connection. If the error arrives in the
-                // same instant as the data, URLSession reports the error before handing over the
-                // buffered bytes, and the client can only say "not running" (known edge case).
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
                     self.client?.urlProtocol(self, didFailWithError: URLError(thenError))
                 }
@@ -45,20 +59,18 @@ final class StubURLProtocol: URLProtocol {
     }
 }
 
-/// Runs async check code from the synchronous harness.
-func blocking<T>(_ body: @escaping () async throws -> T) throws -> T {
-    let done = DispatchSemaphore(value: 0)
-    var result: Result<T, Error>!
-    Task.detached {
-        do { result = .success(try await body()) } catch { result = .failure(error) }
-        done.signal()
-    }
-    done.wait()
-    return try result.get()
+func blocking<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) throws -> T {
+    try runBlocking(body)
 }
 
 enum LLMChecks {
-    static func collect(_ client: OllamaClient) throws -> (text: String, last: ChatChunk?, error: Error?) {
+    struct CollectResult: Sendable {
+        let text: String
+        let last: ChatChunk?
+        let error: (any Error)?
+    }
+
+    static func collect(_ client: OllamaClient) throws -> CollectResult {
         let request = ChatRequest(model: "m", messages: [ChatMessage(role: "user", content: "hi")])
         return try blocking {
             var text = ""
@@ -68,9 +80,9 @@ enum LLMChecks {
                     text += chunk.message?.content ?? ""
                     last = chunk
                 }
-                return (text, last, nil)
+                return CollectResult(text: text, last: last, error: nil)
             } catch {
-                return (text, last, error)
+                return CollectResult(text: text, last: last, error: error)
             }
         }
     }
@@ -148,8 +160,6 @@ enum LLMChecks {
             expect(!noScreen[0].content.contains("screenshot"), "promptNoScreenDropsScreenSentences")
             expectEqual(noScreen.last?.images, nil, "promptNoScreen no images")
 
-            // The misheard hint is per turn, only when whisper was very unsure (12/12: an always-on
-            // hint made the 2b model answer "I didn't catch it" to clear questions).
             expect(!noScreen[0].content.contains("misheard"), "promptNoAlwaysOnMisheardHint")
             expect(!noScreen.last!.content.contains("unclearly"), "promptClearHasNoHint")
             let unclear = PromptBuilder.messages(history: [], userText: "satu tomu satu raba", languageName: "Indonesian",
@@ -160,7 +170,6 @@ enum LLMChecks {
             expect(!PromptBuilder.isUnclear(confidence: 0.74), "unclearNormalConfidence")
             expect(!PromptBuilder.isUnclear(confidence: nil), "unclearUnknownConfidence")
 
-            // History goes between the system prompt and the new question.
             let hist = [ChatMessage(role: "user", content: "Can you make something?"),
                         ChatMessage(role: "assistant", content: "Sure! What do you want to make?")]
             let follow = PromptBuilder.messages(history: hist, userText: "Maybe a poster design", languageName: "English",
@@ -171,7 +180,6 @@ enum LLMChecks {
         Harness.run("ScreenRouterGate") {
             expect(ScreenRouter.obviouslyAboutScreen("Apa di skrim saya?"), "keywordSkrim")
             expect(ScreenRouter.obviouslyAboutScreen("Apa yang ada di skrin?"), "keywordSkrin")
-            // Pointing or UI words: the model decides. Without them: no screen, no model call.
             for q in ["Write a reply to this email", "Where is the save button?", "Apa yang harus saya klik di sini?",
                       "Jelaskan grafik ini", "このボタンは何?", "Is this website safe?", "What app is open?",
                       "What am I looking at?", "Translate this paragraph for me"] {
@@ -191,14 +199,11 @@ enum LLMChecks {
             h.record(user: "Can you make something?", assistant: "Sure! What do you want to make?", at: t0)
             expectEqual(h.messages(at: t0.addingTimeInterval(30)).map(\.content),
                         ["Can you make something?", "Sure! What do you want to make?"], "historyKeepsTurn")
-            // Only the last few turns are kept.
             for i in 1...10 { h.record(user: "q\(i)", assistant: "a\(i)", at: t0.addingTimeInterval(Double(i))) }
             let kept = h.messages(at: t0.addingTimeInterval(20))
             expectEqual(kept.count, ChatHistory.maxTurns * 2, "historyCapped")
             expectEqual(kept.last?.content, "a10", "historyNewestLast")
-            // After a long pause it starts fresh.
             expect(h.messages(at: t0.addingTimeInterval(10 + ChatHistory.idleReset + 1)).isEmpty, "historyIdleReset")
-            // Empty answers are not kept; New Chat clears.
             var e = ChatHistory()
             e.record(user: "hello", assistant: "  ", at: t0)
             expect(e.messages(at: t0).isEmpty, "historySkipsEmptyAnswer")
@@ -255,7 +260,6 @@ enum LLMChecks {
 enum RepetitionChecks {
     static func run() {
         Harness.run("RepetitionGuard") {
-            // The user's real case (12/12): the model went round in circles for 30 s.
             let loop = (["tomu", "tumbuh", "kaki", "tangan", "wajah", "hati", "jiwa", "nafas", "suara", "cinta", "mata", "rasa"])
                 .map { "satu \($0) satu raba" }.joined(separator: "\n")
             expect(RepetitionGuard.isLooping(loop), "repeatCatchesSatuRaba")
@@ -263,7 +267,6 @@ enum RepetitionChecks {
             expect(RepetitionGuard.isLooping(String(repeating: "はい、", count: 30)), "repeatCatchesJapanese")
             expect(RepetitionGuard.isLooping("Okay.\nOkay.\nOkay.\nOkay."), "repeatCatchesSameShortLine")
 
-            // Normal answers must never be cut.
             let en = "The capital of Japan is Tokyo. It has been the seat of government since 1868, when the emperor moved "
                 + "there from Kyoto. Today the greater Tokyo area is home to about thirty seven million people, which makes "
                 + "it the largest metropolitan area in the world. You can reach it from most big cities by train or plane."
@@ -276,7 +279,6 @@ enum RepetitionChecks {
                 + "5. Klik tombol Kembali.\n6. Klik tombol Selesai."
             let math = "1 + 1 = 2, 2 + 2 = 4, 3 + 3 = 6, 4 + 4 = 8, 5 + 5 = 10, 6 + 6 = 12, 7 + 7 = 14, 8 + 8 = 16."
             for (name, text) in [("En", en), ("Id", id), ("Ja", ja), ("Steps", steps), ("Math", math)] {
-                // Check every prefix, as the guard runs on each streamed piece.
                 var cut = false
                 for end in text.indices where RepetitionGuard.isLooping(String(text[..<end])) { cut = true; break }
                 expect(!cut, "repeatKeepsNormal\(name)")

@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>LSMinimumSystemVersion</key>
@@ -25,6 +25,16 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Pip listens only while you hold the hotkey, to understand your question.</string>
+	<string>Pip uses your microphone for push-to-talk commands and optional on-device hands-free wake-word detection ("Pip" / "Hello Pip").</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Pip uses your approximate location to provide accurate real-time local weather and timezone context.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Pip uses Automation to control system volume, media playback, and open desktop applications on your command.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Pip advertises a local companion service over Bonjour so your paired iOS or Android device can control Pip over your local network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_pip-companion._tcp</string>
+	</array>
 </dict>
 </plist>

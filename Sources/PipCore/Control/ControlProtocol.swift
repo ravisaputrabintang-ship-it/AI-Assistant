@@ -12,6 +12,30 @@ public struct ControlPlan: Equatable, Sendable {
 
 public enum Modifier: String, CaseIterable, Sendable {
     case cmd, shift, option, ctrl
+
+    public static let aliases: [String: Modifier] = [
+        "cmd": .cmd, "command": .cmd, "⌘": .cmd,
+        "ctrl": .ctrl, "control": .ctrl,
+        "option": .option, "alt": .option, "opt": .option, "⌥": .option,
+        "shift": .shift,
+    ]
+
+    /// Parses modifier names from an array such as `["shift", "cmd"]`.
+    public static func parseList(_ items: [String]) -> Set<Modifier> {
+        var out: Set<Modifier> = []
+        for item in items {
+            for part in item.split(whereSeparator: { $0 == "+" || $0 == "," || $0.isWhitespace }) {
+                if let m = aliases[part.lowercased()] { out.insert(m) }
+            }
+        }
+        return out
+    }
+
+    /// Parses modifier names from a string such as `"shift+cmd"` or `"option, shift"`.
+    public static func parseList(_ raw: String?) -> Set<Modifier> {
+        guard let raw, !raw.isEmpty else { return [] }
+        return parseList([raw])
+    }
 }
 
 /// One key press with modifiers, written like `cmd+shift+v`.
@@ -34,12 +58,6 @@ public struct KeyCombo: Hashable, Sendable, CustomStringConvertible {
         return keys
     }()
 
-    private static let modifierAliases: [String: Modifier] = [
-        "cmd": .cmd, "command": .cmd, "⌘": .cmd,
-        "ctrl": .ctrl, "control": .ctrl,
-        "option": .option, "alt": .option, "opt": .option, "⌥": .option,
-        "shift": .shift,
-    ]
     private static let keyAliases: [String: String] = [
         "enter": "return", "esc": "escape", "backspace": "delete",
     ]
@@ -50,7 +68,7 @@ public struct KeyCombo: Hashable, Sendable, CustomStringConvertible {
         var key: String?
         for raw in s.split(separator: "+", omittingEmptySubsequences: false) {
             let token = raw.trimmingCharacters(in: .whitespaces).lowercased()
-            if let m = modifierAliases[token] {
+            if let m = Modifier.aliases[token] {
                 modifiers.insert(m)
                 continue
             }
@@ -60,6 +78,24 @@ public struct KeyCombo: Hashable, Sendable, CustomStringConvertible {
         }
         guard let key else { return nil }
         return KeyCombo(key: key, modifiers: modifiers)
+    }
+
+    /// Parses one or more comma-separated shortcuts (e.g. `"cmd+a, delete"` or `"cmd+k, return"`).
+    /// Also supports a single comma key (`","` or `"cmd+,"`). Returns `nil` if empty or any segment is invalid.
+    public static func parseSequence(_ s: String) -> [KeyCombo]? {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Fast path: if the whole string parses as a single combo (including "," or "cmd+,"), return it.
+        if let single = parse(trimmed) { return [single] }
+        let segments = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !segments.isEmpty else { return nil }
+        var combos: [KeyCombo] = []
+        for seg in segments {
+            guard let c = parse(seg) else { return nil }
+            combos.append(c)
+        }
+        return combos.isEmpty ? nil : combos
     }
 
     /// Modifiers in the order cmd, ctrl, option, shift, then the key: `cmd+shift+q`.

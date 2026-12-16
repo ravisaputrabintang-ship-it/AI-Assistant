@@ -1,4 +1,4 @@
-// pipctl: headless checks of PipEngine from the command line. Nothing here leaves localhost.
+// pipctl: headless CLI for PipEngine (STT, LLM, routing, voices, TTS, weather, location, UI inspection).
 import Foundation
 import PipCore
 import PipEngine
@@ -11,8 +11,8 @@ func usage() -> Never {
       pipctl route "<question>" ...                   does it need the screen? (yes/no)
       pipctl voices [--langs en,id,ja]                 chosen voice per language
       pipctl say --lang <code> [--stream] "<text>"     speak (--stream: 20 chars / 50 ms)
+      pipctl weather [--online] [city]                 live Open-Meteo weather check
       pipctl stt-profile [--model PATH] [--audio-ctx N] [--runs N] <audio file>...
-                                                      time detection and transcription separately
     """)
     exit(64)
 }
@@ -62,8 +62,6 @@ func stt(_ args: [String]) throws {
     }
 }
 
-/// Measurement only: times each whisper step on its own, optionally with another model or a
-/// smaller audio context, so speed changes are decided on numbers rather than guesses.
 func sttProfile(_ args: [String]) throws {
     var model = AppPaths.modelsDir().appendingPathComponent(SpeechRecognizer.modelFileName).path
     var audioCtx: Int32 = 0
@@ -104,7 +102,6 @@ func sttProfile(_ args: [String]) throws {
     }
 }
 
-/// Streams one answer from the local model and prints where the time went.
 func ask(_ args: [String]) async throws {
     var model = PipSettings.defaultModel
     var imagePath: String?
@@ -164,6 +161,16 @@ func ask(_ args: [String]) async throws {
           + "eval_count=\(last?.eval_count.map(String.init) ?? "-") total=\(ms(ContinuousClock.now - start))ms")
 }
 
+func weather(_ args: [String]) async throws {
+    let allowNet = args.contains("--online") || PipSettings().allowInternet
+    let city = args.filter { $0 != "--online" }.joined(separator: " ")
+    let wx = WeatherService(internetAllowed: { allowNet }, weatherEnabled: { true })
+    let loc = LocationService(weatherService: wx, internetAllowed: { allowNet }, ipFallbackEnabled: { true })
+    let resolved = city.isEmpty ? await loc.resolve() : nil
+    let snap = try await wx.weather(forCity: city.isEmpty ? nil : city, fallbackLocation: resolved)
+    print(snap.summary(unit: PipSettings().temperatureUnit))
+}
+
 @MainActor
 func voices(_ args: [String]) {
     var langs = PipSettings.defaultLanguages
@@ -180,7 +187,6 @@ func voices(_ args: [String]) {
     }
 }
 
-/// Speaks text; with --stream it arrives 20 characters every 50 ms, like a model's reply.
 @MainActor
 func say(_ args: [String]) {
     var lang = "en"
@@ -226,8 +232,16 @@ let args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first else { usage() }
 if command == "voices" { voices(Array(args.dropFirst())); exit(0) }
 if command == "say" { say(Array(args.dropFirst())); exit(0) }
+if command == "weather" {
+    do {
+        try await weather(Array(args.dropFirst()))
+    } catch {
+        FileHandle.standardError.write("pipctl weather: \(error)\n".data(using: .utf8)!)
+        exit(1)
+    }
+    exit(0)
+}
 if command == "route" {
-    // pipctl route "<question>" ... : prints yes/no for each, and how it was decided.
     let client = OllamaClient()
     guard await client.isRunning() else { print(OllamaError.notRunning.userMessage); exit(3) }
     let model = PipSettings().model
