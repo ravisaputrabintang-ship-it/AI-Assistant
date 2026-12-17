@@ -152,11 +152,15 @@ public final class PipSettings: @unchecked Sendable {
     public static let geminiModelChoices: [GeminiModelChoice] = [
         GeminiModelChoice(id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", note: "Fastest · free tier"),
         GeminiModelChoice(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", note: "Smarter, slower · free tier"),
+        GeminiModelChoice(id: "gemini-3-flash-preview", name: "Gemini 3 Flash (preview)", note: "Extra fallback · free access not confirmed"),
     ]
     public static let defaultLanguages = ["en", "id", "ja"]
     public static let defaultGeminiModel = "gemini-3.5-flash-lite"
     /// Used when the main model's free quota runs out.
     public static let backupGeminiModel = "gemini-4-hydrogen"
+    /// Tried in this order when the chosen model's free quota is used up. Each model has its own daily
+    /// quota, so a later one may still have room. A model without free access fails and is skipped.
+    public static let geminiFallbackModels = ["gemini-4-hydrogen", "gemini-3-flash-preview"]
     public static let defaultGeminiTTSModel = "gemini-3.8-flash-lite-tts"
     public static let defaultWakePhrases = ["pip", "hello pip"]
     public static let defaultGeminiVoice = "Kore"

@@ -112,7 +112,7 @@ public struct BrainChooser: Sendable {
     /// Set by `recordFailure`, cleared by `recordSuccess`.
     public private(set) var lastFailure: GeminiFailure?
     private var backoffUntil: Date?
-    private var primaryQuotaUntil: Date?
+    private var modelQuotaUntil: [String: Date] = [:]
 
     public init() {}
 
@@ -141,15 +141,21 @@ public struct BrainChooser: Sendable {
         backoffUntil = max(backoffUntil ?? end, end)
     }
 
-    /// The main model's free quota is used up: use the backup model for the next 15 minutes instead of
-    /// asking the main one first and waiting for the error on every question.
-    public mutating func recordPrimaryQuota(at date: Date) {
-        primaryQuotaUntil = date.addingTimeInterval(Self.quotaBackoff)
+    /// This model's free quota is used up: skip it for the next 15 minutes instead of asking it first and
+    /// waiting for the error on every question.
+    public mutating func recordModelQuota(_ model: String, at date: Date) {
+        modelQuotaUntil[model] = date.addingTimeInterval(Self.quotaBackoff)
     }
 
-    public func primaryQuotaActive(now: Date) -> Bool {
-        if let primaryQuotaUntil { return now < primaryQuotaUntil }
+    public func modelQuotaActive(_ model: String, now: Date) -> Bool {
+        if let until = modelQuotaUntil[model] { return now < until }
         return false
+    }
+
+    /// The first model in `ModelChain.order` whose quota isn't known to be used up, or nil if all are.
+    public func availableModel(selected: String, fallbacks: [String], now: Date) -> String? {
+        ModelChain.order(selected: selected, fallbacks: fallbacks)
+            .first { !modelQuotaActive($0, now: now) }
     }
 
     /// Clears the last failure. An active back-off is left alone, so a success can't shorten it.
@@ -190,5 +196,15 @@ public enum NeuralTTSPause {
 
     public static func seconds(for error: Error) -> TimeInterval {
         FallbackRule.failure(for: error) == .quota ? quota : other
+    }
+}
+
+/// The order Pip tries Gemini models in: the one chosen in settings first, then the fallbacks.
+public enum ModelChain {
+    public static func order(selected: String, fallbacks: [String]) -> [String] {
+        var seen = Set<String>()
+        return ([selected] + fallbacks)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 }
