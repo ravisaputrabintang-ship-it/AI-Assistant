@@ -17,8 +17,9 @@ public final class SileroVAD: VADFrameScoring, @unchecked Sendable {
     private let vctx: OpaquePointer
     private let queue = DispatchQueue(label: "local.pip.vad", qos: .userInitiated)
 
+    /// One thread by default: frames arrive every 80 ms, and a second OpenMP thread spins between them.
     public init?(modelPath: String = AppPaths.modelsDir().appendingPathComponent(SileroVAD.modelFileName).path,
-                 threads: Int = 2) {
+                 threads: Int = 1) {
         guard FileManager.default.fileExists(atPath: modelPath) else { return nil }
         WhisperEngine.ensureBackendsLoaded()
         var params = whisper_vad_default_context_params()

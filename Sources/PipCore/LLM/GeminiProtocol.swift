@@ -82,25 +82,21 @@ public enum GeminiProtocol {
         return try JSONSerialization.data(withJSONObject: root)
     }
 
-    /// Encodes a model functionCall turn + user functionResponse turn to continue a tool loop.
-    public static func toolTurnPair(call: ToolCall, result: ToolExecutionResult) -> [[String: Any]] {
-        let argsObj = call.decodeArguments()
-        let responseObj: Any = (try? JSONSerialization.jsonObject(with: Data(result.outputJSON.utf8)))
-            ?? ["result": result.summary, "ok": result.succeeded]
-        return [
-            [
-                "role": "model",
-                "parts": [
-                    ["functionCall": ["name": call.name, "args": argsObj]]
-                ],
-            ],
-            [
-                "role": "user",
-                "parts": [
-                    ["functionResponse": ["name": call.name, "response": responseObj]]
-                ],
-            ],
-        ]
+    /// One round of a tool loop: the model's calls (with their thought signatures) in one turn,
+    /// then every result in one turn.
+    public static func toolTurns(calls: [ToolCall], results: [ToolExecutionResult]) -> [[String: Any]] {
+        var asked: [[String: Any]] = []
+        var answered: [[String: Any]] = []
+        for (call, result) in zip(calls, results) {
+            var part: [String: Any] = ["functionCall": ["name": call.name, "args": call.decodeArguments()]]
+            if let signature = call.thoughtSignature { part["thoughtSignature"] = signature }
+            asked.append(part)
+            let response: Any = (try? JSONSerialization.jsonObject(with: Data(result.outputJSON.utf8)))
+                ?? ["result": result.summary, "ok": result.succeeded]
+            answered.append(["functionResponse": ["name": call.name, "response": response]])
+        }
+        guard !asked.isEmpty else { return [] }
+        return [["role": "model", "parts": asked], ["role": "user", "parts": answered]]
     }
 
     private static func nested(_ path: [String], _ value: String) -> Any {
@@ -135,7 +131,8 @@ public enum GeminiProtocol {
                 let argsData = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data("{}".utf8)
                 let argsJSON = String(decoding: argsData, as: UTF8.self)
                 let id = (fc["id"] as? String) ?? UUID().uuidString
-                out.append(.functionCall(ToolCall(id: id, name: name, argumentsJSON: argsJSON)))
+                out.append(.functionCall(ToolCall(id: id, name: name, argumentsJSON: argsJSON,
+                                                  thoughtSignature: part["thoughtSignature"] as? String)))
             }
         }
         return out

@@ -48,7 +48,7 @@ let package = Package(
         // System-library bridge around libwhisper + libggml (whisper.cpp).
         .systemLibrary(name: "CWhisper"),
 
-        // Platform-neutral async services (Gemini FC/Neural TTS, Ollama, Weather, Location, VAD/Whisper, WakeWord, Companion RPC, Rotating Logs). Swift 6.
+        // Platform-neutral async services (Gemini FC/Neural TTS, Weather, Location, VAD/Whisper, WakeWord, Companion RPC, Rotating Logs). Swift 6.
         .target(
             name: "PipServices",
             dependencies: ["PipCore", "CWhisper"],

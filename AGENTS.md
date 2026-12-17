@@ -1,6 +1,6 @@
 # Pip — Agent & Contributor Engineering Guide
 
-Pip is a privacy-conscious, low-latency, hands-free AI assistant supporting local + cloud intelligence, universal OS automation, wake-word detection, neural TTS, real-time geolocation/weather, and desktop-mobile companion workflows.
+Pip is a privacy-conscious, low-latency, hands-free AI assistant answering through Google Gemini (there is no offline model; OS fast-paths such as opening apps work offline), universal OS automation, wake-word detection, neural TTS, real-time geolocation/weather, and desktop-mobile companion workflows.
 
 ---
 
@@ -18,11 +18,11 @@ Personal AI Agent/
 ├── Sources/
 │   ├── CWhisper/                     # System/bundled C bridge to whisper.cpp + ggml
 │   ├── PipCore/                      # PURE Swift 6 logic — ZERO AppKit, AVFoundation, Carbon, or OS UI imports
-│   │   ├── Audio/                    # AudioClip, AudioMath, AudioGate, SPSCRingBuffer
+│   │   ├── Audio/                    # AudioClip, AudioMath, AudioGate, SPSCRingBuffer, EchoGuard
 │   │   ├── Automation/               # AutomationDriver protocol, ControlAction, ExecutionPolicy (Tier 0-3), ControlRules
 │   │   ├── Context/                  # ContextEnvelope, PromptBuilder
 │   │   ├── Language/                 # Transcript, LanguageChooser, LanguageCheck, MadeUpPhraseFilter
-│   │   ├── LLM/                      # ChatMessage, BrainChooser, GeminiProtocol, OllamaProtocol, RepetitionGuard
+│   │   ├── LLM/                      # ChatMessage, BrainChooser (+ OfflineNotice), GeminiProtocol, RepetitionGuard
 │   │   ├── Net/                      # Capability-scoped NetworkPolicy
 │   │   ├── Overlay/                  # OutputPanelPlacement, ThemeTokens
 │   │   ├── Settings/                 # PipSettingsStore, AppPaths, Preference models
@@ -31,7 +31,7 @@ Personal AI Agent/
 │   ├── PipServices/                  # Platform-neutral async actors & network/AI clients (Swift 6)
 │   │   ├── Audio/                    # SileroVAD, WakeWordDetector
 │   │   ├── Companion/                # PipCompanionServer (mDNS + E2EE WebSocket RPC protocol)
-│   │   ├── LLM/                      # GeminiClient (Interactions/FC/Grounding), OllamaClient, IntentEngine
+│   │   ├── LLM/                      # GeminiClient (Interactions/FC/Grounding), IntentEngine
 │   │   ├── Location/                 # LocationService (OS -> IP -> Manual fallback)
 │   │   ├── Net/                      # NetworkWatcher
 │   │   ├── Speech/                   # STTActor (WhisperEngine + LanguageCheck)

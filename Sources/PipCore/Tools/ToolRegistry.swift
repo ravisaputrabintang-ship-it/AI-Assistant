@@ -1,13 +1,16 @@
 import Foundation
 
-/// A single structured tool invocation emitted by the LLM (Gemini Function Calling or Ollama Tools).
+/// A single structured tool invocation emitted by the LLM (Gemini Function Calling).
 public struct ToolCall: Equatable, Sendable {
     public var id: String
     public var name: String
     /// JSON-encoded argument dictionary string (kept as String for strict `Sendable` conformance).
     public var argumentsJSON: String
+    /// Opaque token Gemini attaches to a call; it must be sent back with that call.
+    public var thoughtSignature: String?
 
-    public init(id: String = UUID().uuidString, name: String, argumentsJSON: String) {
+    public init(id: String = UUID().uuidString, name: String, argumentsJSON: String, thoughtSignature: String? = nil) {
+        self.thoughtSignature = thoughtSignature
         self.id = id
         self.name = name
         self.argumentsJSON = argumentsJSON
@@ -154,7 +157,7 @@ public enum ToolName: String, CaseIterable, Sendable {
     }
 }
 
-/// Generates Gemini `functionDeclarations` and Ollama `tools` JSON schemas for Pip's built-in toolset.
+/// Generates Gemini `functionDeclarations` for Pip's built-in toolset.
 public enum ToolRegistry {
     public struct Param: Sendable {
         public let name: String

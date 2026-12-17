@@ -92,9 +92,12 @@ enum AudioAndTTSChecks {
     private final class MockVAD: VADFrameScoring, @unchecked Sendable {
         private let lock = NSLock()
         private var prob: Float = 0
+        private var count = 0
 
+        /// How many frames the voice model was run on.
+        var calls: Int { lock.withLock { count } }
         func setProb(_ p: Float) { lock.withLock { prob = p } }
-        func speechProbability(forFrame samples: [Float]) -> Float { lock.withLock { prob } }
+        func speechProbability(forFrame samples: [Float]) -> Float { lock.withLock { count += 1; return prob } }
         func reset() {}
     }
 
@@ -116,10 +119,67 @@ enum AudioAndTTSChecks {
         }
     }
 
+    /// Wakes only when the window holds at least `marked` samples of the marker tone.
+    private struct MarkerScorer: WakeWordScorer {
+        let marked: Int
+        func detectWake(in samples: [Float], phrases: [String], sensitivity: Double) async -> WakePhraseMatcher.MatchResult? {
+            samples.filter { $0 > 0.15 }.count >= marked ? WakePhraseMatcher.match("hello pip", phrases: phrases) : nil
+        }
+    }
+
+    private static func wakes(lead: Int, phrase: Int, needs: Int) throws -> Bool {
+        try runBlocking { () async -> Bool in
+            let vad = MockVAD()
+            vad.setProb(0.95)
+            let detector = WakeWordDetector(ringBuffer: SPSCRingBuffer(minimumCapacity: 16_384), vad: vad,
+                                            scorer: MarkerScorer(marked: needs * WakeWordDetector.frameSize),
+                                            phrases: { ["hello pip"] }, sensitivity: { 0.6 }, bargeIn: { false })
+            var woke = false
+            let frames = [Float](repeating: 0.12, count: lead) + [Float](repeating: 0.2, count: phrase)
+                + [Float](repeating: 0.002, count: 8)
+            for (i, level) in frames.enumerated() {
+                if level < 0.01 { vad.setProb(0.05) }
+                let events = await detector.processFrameForTesting(
+                    [Float](repeating: level, count: WakeWordDetector.frameSize), nowMs: i * 80)
+                for event in events { if case .triggered = event { woke = true } }
+            }
+            return woke
+        }
+    }
+
     private static func runWakeWordPipelineIntegrationChecks() {
+        Harness.run("QuietRoomSkipsVoiceModel") {
+            let vad = MockVAD()
+            vad.setProb(0.9)
+            let detector = WakeWordDetector(ringBuffer: SPSCRingBuffer(minimumCapacity: 16_384), vad: vad,
+                                            scorer: MarkerScorer(marked: 0), phrases: { ["hello pip"] },
+                                            sensitivity: { 0.6 }, bargeIn: { false })
+            let hum = [Float](repeating: 0.002, count: WakeWordDetector.frameSize)
+            try runBlocking { () async -> Void in
+                for i in 0..<50 { _ = await detector.processFrameForTesting(hum, nowMs: i * 80) }
+            }
+            expectEqual(vad.calls, 0, "quietFramesNeverRunTheVoiceModel")
+        }
+
+        Harness.run("WakeWindowCoversRealSpeech") {
+            expect(try wakes(lead: 0, phrase: 22, needs: 20), "slowPhraseFitsTheWindow")
+            expect(try wakes(lead: 30, phrase: 12, needs: 11), "phraseAfterOtherTalkIsNotCutInHalf")
+            for text in ["Ok hello pip.", "Um, hey Pip, what time is it?"] {
+                expect(WakePhraseMatcher.match(text, phrases: ["hello pip"]) != nil, "greetingMidWindowWakes \(text)")
+            }
+            expectEqual(WakePhraseMatcher.match("Um, hey Pip, what time is it?", phrases: ["hello pip"])?.trailingCommand,
+                        "what time is it", "commandAfterMidWindowWake")
+            expect(WakePhraseMatcher.match("I like to say pip", phrases: ["hello pip"]) == nil, "barePipMidSentenceDoesNotWake")
+        }
+
         Harness.run("WakeWordPipelineIntegration") {
-            let (idleCalls, spikeCalls, earlyTriggered, capturedTrailing, bargeDuckSeen, bargeTriggered) = try runBlocking {
-                () async -> (Int, Int, Bool, String?, Bool, Bool) in
+            // Whisper hears the synthetic and many real "Hello Pip" openings as "Hello beep".
+            expectEqual(WakePhraseMatcher.match("Hello beep.", phrases: ["pip", "hello pip"])?.matchedPhrase,
+                        "hello pip", "greetingPlusBeepWakes")
+            expect(WakePhraseMatcher.match("Beep.", phrases: ["pip", "hello pip"]) == nil, "bareBeepDoesNotWake")
+
+            let (idleCalls, spikeCalls, earlyTriggered, capturedEarly, capturedSeconds, bargeDuckSeen, bargeTriggered) = try runBlocking {
+                () async -> (Int, Int, Bool, Bool, Double, Bool, Bool) in
                 let ring = SPSCRingBuffer(minimumCapacity: 16_384)
                 let vad = MockVAD()
                 let scorer = MockWakeScorer()
@@ -156,26 +216,31 @@ enum AudioAndTTSChecks {
                 _ = await detector.processFrameForTesting(quietFrame, nowMs: t); t += 80
                 let callsAfterSpike = scorer.calls
 
-                // 3. One-breath "Hello Pip, open Safari" triggers at early checkpoint + pause -> preParsedCommand
-                scorer.setNext("Hello Pip, open Safari")
+                // 3. The wake window's text only triggers; the command is the full clip, ended by silence
+                scorer.setNext("Hello beep. Hello beep.")
                 var sawTrigger = false
-                var trailing: String?
+                var capturedEarly = false
+                var capturedSeconds = 0.0
                 vad.setProb(0.95)
                 for _ in 0..<6 {
                     let evs = await detector.processFrameForTesting(speechFrame, nowMs: t); t += 80
-                    for ev in evs {
-                        if case .triggered = ev { sawTrigger = true }
-                        if case .commandCaptured(_, let pre) = ev { trailing = pre }
-                    }
+                    for ev in evs { if case .triggered = ev { sawTrigger = true } }
                 }
-                // Trailing silence (720 ms >= 700 ms endpointing) finishes one-breath command capture
+                // A pause right after the wake phrase must not end the turn with the wake phrase as the command
+                vad.setProb(0.05)
+                for _ in 0..<12 {
+                    let evs = await detector.processFrameForTesting(quietFrame, nowMs: t); t += 80
+                    for ev in evs { if case .commandCaptured = ev { capturedEarly = true } }
+                }
+                // Then the command is spoken and 720 ms of silence ends it
+                vad.setProb(0.95)
+                for _ in 0..<10 {
+                    _ = await detector.processFrameForTesting(speechFrame, nowMs: t); t += 80
+                }
                 vad.setProb(0.05)
                 for _ in 0..<10 {
                     let evs = await detector.processFrameForTesting(quietFrame, nowMs: t); t += 80
-                    for ev in evs {
-                        if case .triggered = ev { sawTrigger = true }
-                        if case .commandCaptured(_, let pre) = ev { trailing = pre }
-                    }
+                    for ev in evs { if case .commandCaptured(let clip) = ev { capturedSeconds = clip.duration } }
                 }
 
                 // 4. Active TTS + sustained loud near-field voice -> ducks at 160 ms, confirms barge-in at 320 ms
@@ -190,13 +255,14 @@ enum AudioAndTTSChecks {
                         if case .bargeInTriggered = ev { sawBarge = true }
                     }
                 }
-                return (callsAfterIdle, callsAfterSpike, sawTrigger, trailing, sawDuck, sawBarge)
+                return (callsAfterIdle, callsAfterSpike, sawTrigger, capturedEarly, capturedSeconds, sawDuck, sawBarge)
             }
 
             expectEqual(idleCalls, 0, "idleSilenceNeverInvokesScorer")
             expectEqual(spikeCalls, 0, "single80msSpikeIgnored")
             expect(earlyTriggered, "earlyCheckpointTriggersWakeWord")
-            expectEqual(capturedTrailing, "open Safari", "capturesOneBreathTrailingCommand")
+            expect(!capturedEarly, "pauseAfterWakePhraseDoesNotEndTheTurn")
+            expect(capturedSeconds > 1.5, "commandClipHoldsTheSpokenCommand")
             expect(bargeDuckSeen, "emitsDuckingBeforeBargeIn")
             expect(bargeTriggered, "emitsBargeInTriggeredOnSustainedSpeech")
         }
@@ -505,7 +571,7 @@ enum AudioAndTTSChecks {
         Harness.run("FullVoiceLoopNoSelfTrigger") {
             let result = try runMainActorBlocking { () async -> (
                 triggeredPhrase: String?,
-                capturedCommand: String?,
+                capturedCommand: Bool,
                 streamedSentences: [String],
                 echoScorerCalls: Int,
                 echoSelfTriggers: Int,
@@ -567,13 +633,13 @@ enum AudioAndTTSChecks {
                 vad.setProb(0.95)
                 var t = 0
                 var trigPhrase: String?
-                var capturedCmd: String?
+                var capturedCmd = false
 
                 for _ in 0..<6 {
                     let evs = await detector.processFrameForTesting(speechFrame, nowMs: t); t += 80
                     for ev in evs {
                         if case .triggered(let p) = ev { trigPhrase = p }
-                        if case .commandCaptured(_, let pre) = ev { capturedCmd = pre }
+                        if case .commandCaptured = ev { capturedCmd = true }
                     }
                 }
                 vad.setProb(0.05)
@@ -581,7 +647,7 @@ enum AudioAndTTSChecks {
                     let evs = await detector.processFrameForTesting(quietFrame, nowMs: t); t += 80
                     for ev in evs {
                         if case .triggered(let p) = ev { trigPhrase = p }
-                        if case .commandCaptured(_, let pre) = ev { capturedCmd = pre }
+                        if case .commandCaptured = ev { capturedCmd = true }
                     }
                 }
 
@@ -657,7 +723,7 @@ enum AudioAndTTSChecks {
             }
 
             expectEqual(result.triggeredPhrase, "hello pip", "loopTriggersHelloPip")
-            expectEqual(result.capturedCommand, "what's the weather", "loopCapturesCommand")
+            expect(result.capturedCommand, "loopCapturesCommand")
             expectEqual(result.streamedSentences, ["It is 29 degrees Celsius in Jakarta.", "Have a great day!"], "loopNormalizesAndStreamsSentences")
             expectEqual(result.echoScorerCalls, 0, "loopZeroScorerCallsDuringTTSEcho")
             expectEqual(result.echoSelfTriggers, 0, "loopZeroSelfTriggersDuringTTS")

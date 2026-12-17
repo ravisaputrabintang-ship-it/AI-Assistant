@@ -55,7 +55,40 @@ enum GeminiSelfTest {
             await ask("selftest d\(i + 1) default", client, msgs, nil)
             await ask("selftest d\(i + 1) candidate", client, msgs, candidateThinking)
         }
+        await toolRoundTrip(client)
         PipLog.info("selftest done")
+    }
+
+    // MARK: Tool round trip
+
+    /// (e) asks for a tool call, then answers it with a made-up result. Nothing is executed.
+    private static func toolRoundTrip(_ client: GeminiClient) async {
+        await pace()
+        let line = await withLimit { () -> String in
+            let ask = [ChatMessage(role: "user", content: "What is the weather in Tokyo? Use the get_weather tool.")]
+            let tools = ToolRegistry.geminiFunctionDeclarations(weatherEnabled: true, screenControlEnabled: false)
+            var calls: [ToolCall] = []
+            var step = "call"
+            do {
+                for try await event in client.streamEvents(messages: ask, thinking: nil, functionDeclarations: tools) {
+                    if case .functionCall(let call) = event { calls.append(call) }
+                }
+                step = "follow_up"
+                let results = calls.map {
+                    ToolExecutionResult(callID: $0.id, toolName: $0.name, succeeded: true, summary: "Tokyo: 12 C, clear")
+                }
+                var reply = ""
+                for try await event in client.streamEvents(messages: ask, thinking: nil, functionDeclarations: tools,
+                                                           extraTurns: GeminiProtocol.toolTurns(calls: calls, results: results)) {
+                    if case .text(let text) = event { reply += text }
+                }
+                let signed = calls.filter { $0.thoughtSignature != nil }.count
+                return "ok calls=\(calls.count) signed=\(signed) reply_chars=\(reply.count)"
+            } catch {
+                return "failed step=\(step) calls=\(calls.count) error=\(error)"
+            }
+        }
+        PipLog.info("selftest e tool \(line ?? "timeout")")
     }
 
     // MARK: Requests

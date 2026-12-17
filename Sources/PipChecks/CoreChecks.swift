@@ -19,7 +19,6 @@ enum CoreChecks {
 
             let settings = PipSettings(defaults: defaults)
             expectEqual(settings.debugMode, false, "settingsDefaults debugMode")
-            expectEqual(settings.model, "qwen3-vl:2b-instruct", "settingsDefaults model")
             expectEqual(settings.preferredLanguages, ["en", "id", "ja"], "settingsDefaults languages")
             expectEqual(settings.hotkey, .controlOptionSpace, "settingsDefaults hotkey")
 

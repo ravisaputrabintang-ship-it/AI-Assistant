@@ -10,13 +10,13 @@ enum BrainChecks {
             // Choice order: internet off, then no key, then network down, then back-off.
             let fresh = BrainChooser()
             expectEqual(fresh.choose(internetAllowed: false, hasKey: true, networkUp: true, now: t0),
-                        .local(reason: "internet-off"), "brainInternetOff")
+                        .unavailable(reason: "internet-off"), "brainInternetOff")
             expectEqual(fresh.choose(internetAllowed: true, hasKey: false, networkUp: true, now: t0),
-                        .local(reason: "no-key"), "brainNoKey")
+                        .unavailable(reason: "no-key"), "brainNoKey")
             expectEqual(fresh.choose(internetAllowed: true, hasKey: true, networkUp: false, now: t0),
-                        .local(reason: "offline"), "brainOffline")
+                        .unavailable(reason: "offline"), "brainOffline")
             expectEqual(fresh.choose(internetAllowed: false, hasKey: false, networkUp: false, now: t0),
-                        .local(reason: "internet-off"), "brainInternetOffWins")
+                        .unavailable(reason: "internet-off"), "brainInternetOffWins")
             expectEqual(fresh.choose(internetAllowed: true, hasKey: true, networkUp: true, now: t0),
                         .online, "brainOnline")
 
@@ -26,7 +26,7 @@ enum BrainChecks {
             expectEqual(quota.lastFailure, .quota, "lastFailureRecorded")
             expectEqual(quota.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                      now: t0.addingTimeInterval(899)),
-                        .local(reason: "backoff"), "quotaBacksOff15Min")
+                        .unavailable(reason: "quota"), "quotaBacksOff15Min")
             expectEqual(quota.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                      now: t0.addingTimeInterval(901)),
                         .online, "quotaBackoffEnds")
@@ -36,7 +36,7 @@ enum BrainChecks {
             timeout.recordFailure(.timeout, at: t0)
             expectEqual(timeout.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                        now: t0.addingTimeInterval(59)),
-                        .local(reason: "backoff"), "timeoutBacksOffOneMinute")
+                        .unavailable(reason: "backoff"), "timeoutBacksOffOneMinute")
             expectEqual(timeout.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                        now: t0.addingTimeInterval(61)),
                         .online, "timeoutBackoffEnds")
@@ -46,7 +46,7 @@ enum BrainChecks {
             rejected.recordFailure(.keyRejected, at: t0)
             expectEqual(rejected.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                         now: t0.addingTimeInterval(59)),
-                        .local(reason: "backoff"), "keyRejectedBacksOffOneMinute")
+                        .unavailable(reason: "key-rejected"), "keyRejectedBacksOffOneMinute")
             expectEqual(rejected.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                         now: t0.addingTimeInterval(61)),
                         .online, "keyRejectedBackoffEnds")
@@ -57,13 +57,13 @@ enum BrainChecks {
             stacked.recordFailure(.other("http-500"), at: t0.addingTimeInterval(10))
             expectEqual(stacked.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                        now: t0.addingTimeInterval(899)),
-                        .local(reason: "backoff"), "otherFailureDoesNotShortenQuotaBackoff")
+                        .unavailable(reason: "backoff"), "otherFailureDoesNotShortenQuotaBackoff")
             var extended = BrainChooser()
             extended.recordFailure(.timeout, at: t0)
             extended.recordFailure(.quota, at: t0.addingTimeInterval(10))
             expectEqual(extended.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                         now: t0.addingTimeInterval(899)),
-                        .local(reason: "backoff"), "laterFailureExtendsBackoff")
+                        .unavailable(reason: "quota"), "laterFailureExtendsBackoff")
 
             // Success clears the last failure but does not shorten an active back-off.
             var recovered = BrainChooser()
@@ -72,7 +72,7 @@ enum BrainChecks {
             expectEqual(recovered.lastFailure, nil, "successClearsLastFailure")
             expectEqual(recovered.choose(internetAllowed: true, hasKey: true, networkUp: true,
                                          now: t0.addingTimeInterval(10)),
-                        .local(reason: "backoff"), "successKeepsActiveBackoff")
+                        .unavailable(reason: "backoff"), "successKeepsActiveBackoff")
 
             // Failure reasons as logged.
             expectEqual(GeminiFailure.quota.logReason, "http-429", "logReasonQuota")
@@ -98,68 +98,8 @@ enum BrainChecks {
                         "failureOtherBadRequest")
         }
 
-        Harness.run("LocalModelKeeper") {
-            // Online: the local model is unloaded once; offline: loaded once. No repeat requests.
-            var k = LocalModelKeeper()
-            expectEqual(k.update(for: .online), .unload, "keeperUnloadsWhenOnline")
-            expectEqual(k.update(for: .online), nil, "keeperUnloadsOnce")
-            expectEqual(k.update(for: .local(reason: "internet-off")), .load, "keeperLoadsWhenOffline")
-            expectEqual(k.update(for: .local(reason: "network-down")), nil, "keeperLoadsOnce")
-            expectEqual(k.update(for: .online), .unload, "keeperUnloadsAgain")
-            // A failed request leaves the state unknown, so the next update tries again.
-            k.markUnknown()
-            expectEqual(k.update(for: .online), .unload, "keeperRetriesAfterFailure")
-        }
-
-        Harness.run("OllamaUnload") {
-            // Ollama unloads a model on a chat request with no messages and keep_alive 0 (tried 2026-12-13:
-            // done_reason "unload", llama-server gone, ~2.7 GB freed).
-            let data = try! JSONEncoder().encode(ChatRequest.unload(model: "qwen3-vl:2b-instruct"))
-            let json = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
-            expectEqual(json["model"] as? String, "qwen3-vl:2b-instruct", "unloadModel")
-            expectEqual((json["messages"] as? [Any])?.count, 0, "unloadNoMessages")
-            expectEqual(json["keep_alive"] as? String, "0s", "unloadKeepAliveZero")
-        }
-
-        Harness.run("ScreenRouterVia") {
-            // Online, the yes/no question goes to Gemini (the local model is unloaded); same rules otherwise.
-            let asked = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "What does this mean?", via: "gemini") { _ in "Yes." }
-            }
-            expectEqual(asked.0, true, "routerViaAnswerYes")
-            expectEqual(asked.1, "gemini", "routerViaLabel")
-            let no = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "Is this a good idea?", via: "gemini") { _ in "no" }
-            }
-            expectEqual(no.0, false, "routerViaAnswerNo")
-            let keyword = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "What's on my screen?", via: "gemini") { _ in
-                    throw GeminiError.noKey   // must not be asked
-                }
-            }
-            expectEqual(keyword.1, "keyword", "routerViaKeywordSkipsAsk")
-            let failed = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "What does this mean?", via: "gemini") { _ in
-                    throw GeminiError.failure(.timeout)
-                }
-            }
-            expectEqual(failed.0, true, "routerViaFailedSendsScreen")
-            expectEqual(failed.1, "gemini-failed", "routerViaFailedLabel")
-            let doIt = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "fill this sheet with a budget", via: "gemini", doRequests: true) { _ in
-                    throw GeminiError.noKey   // must not be asked
-                }
-            }
-            expectEqual(doIt.0, true, "routerViaDoRequestNeedsScreen")
-            expectEqual(doIt.1, "do-request", "routerViaDoRequestLabel")
-            let local = try! runBlocking {
-                await ScreenRouterClient.needsScreen(question: "fill this sheet with a budget", via: "model") { _ in "no" }
-            }
-            expect(local.1 != "do-request", "routerLocalNeverDoRequest")
-        }
-
         Harness.run("AnswerFallback") {
-            // Gemini failed before any text: this question is answered locally, and the reason is kept.
+            // Gemini failed before any text: the reason is kept and the user is told.
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.quota), gotText: false), .quota, "fallbackOnQuota")
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.noText), gotText: false), .noText, "fallbackOnNoText")
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.timeout), gotText: false), .timeout,
@@ -169,13 +109,13 @@ enum BrainChecks {
             // A stream that ends with neither text nor an error gave no answer either.
             expectEqual(FallbackRule.shouldFallBack(error: nil, gotText: false), .noText, "fallbackWhenStreamEndsEmpty")
 
-            // Some text was already shown and spoken: keep it, don't start again locally.
+            // Some text was already shown and spoken: keep it, don't start again.
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.failure(.other("network:-1009")), gotText: true), nil, "fallbackAfterTextDoesNotRestart")
             expectEqual(FallbackRule.shouldFallBack(error: nil, gotText: true), nil, "noFallbackOnSuccess")
             expect(FallbackRule.shouldFallBack(error: CancellationError(), gotText: false) == nil, "noFallbackOnUserCancel")
 
             // Refused before sending (only in a race after choose said online), or an error from elsewhere:
-            // still answered locally, never silence.
+            // still reported to the user, never silence.
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.blocked, gotText: false), .other("blocked"),
                         "fallbackOnBlockedRace")
             expectEqual(FallbackRule.shouldFallBack(error: GeminiError.noKey, gotText: false), .other("no-key"),
@@ -201,11 +141,11 @@ enum BrainChecks {
                 (.timeout, 2, true, .giveUp),
                 (.noText, 1, true, .retry),
                 (.other("http-503"), 2, true, .giveUp),
-                (.timeout, 1, false, .local(backoff: false)),
-                (.timeout, 2, false, .local(backoff: false)),
-                (.quota, 1, true, .local(backoff: true)),
-                (.keyRejected, 1, true, .local(backoff: true)),
-                (.other("blocked"), 1, false, .local(backoff: true)),
+                (.timeout, 1, false, .unavailable(backoff: false)),
+                (.timeout, 2, false, .unavailable(backoff: false)),
+                (.quota, 1, true, .unavailable(backoff: true)),
+                (.keyRejected, 1, true, .unavailable(backoff: true)),
+                (.other("blocked"), 1, false, .unavailable(backoff: true)),
             ]
             for (f, attempt, online, want) in table {
                 expectEqual(FallbackRule.afterFailure(f, attempt: attempt, stillOnline: online), want,

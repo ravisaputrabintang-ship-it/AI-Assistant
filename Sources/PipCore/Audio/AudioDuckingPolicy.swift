@@ -46,6 +46,12 @@ public enum DuckingDecision: Equatable, Sendable {
 /// Pure, deterministic state machine preventing TTS self-triggering while enabling smooth audio ducking and voice barge-in.
 public struct AudioDuckingController: Equatable, Sendable {
     public static let postTTSEchoTailMs = 350
+    /// Output levels below this count as "not measured".
+    static let minMeasuredOutputRMS: Float = 0.005
+    /// A measured output level times this is the loudest the speaker leak is assumed to get at the microphone.
+    static let leakMargin: Float = 1.8
+    /// Assumed leak when the output level is not measured.
+    static let unmeasuredLeakRMS: Float = 0.2
     public static let duckingConfirmMs = 160      // 2 x 80 ms speech frames triggers smooth duck to 20%
     public static let bargeInConfirmMs = 320      // 4 x 80 ms sustained speech confirms barge-in stop
     public static let unduckSilenceMs = 240       // 3 x 80 ms silence after transient restores 100% volume
@@ -101,7 +107,11 @@ public struct AudioDuckingController: Equatable, Sendable {
                 return .suppress
             }
             // Adaptive echo-aware barge-in threshold: user voice must meaningfully exceed ambient + speaker leak.
-            let bargeRMSThreshold = max(0.04, noiseFloor.floorRMS * 3.2, ttsOutputRMS * 1.35)
+            // Echo cancellation is off, so Pip's own voice reaches the microphone at about 0.1 RMS. When the
+            // output level is not measured (the system voice), assume that much leak instead of none:
+            // otherwise Pip hears itself, "interrupts" itself and answers its own words (2026-12-17).
+            let echoLeak = ttsOutputRMS > Self.minMeasuredOutputRMS ? ttsOutputRMS * Self.leakMargin : Self.unmeasuredLeakRMS
+            let bargeRMSThreshold = max(0.04, noiseFloor.floorRMS * 3.2, echoLeak)
             let strongVoice = micRMS >= bargeRMSThreshold && vadSpeechProb >= max(0.55, vadThresh)
 
             if strongVoice {

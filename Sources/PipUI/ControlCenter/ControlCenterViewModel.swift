@@ -47,9 +47,7 @@ public final class ControlCenterViewModel: ObservableObject {
 
     // Mirrored persisted settings (triggering immediate SwiftUI updates + coordinator callbacks)
     @Published public var allowInternet: Bool
-    @Published public var brainMode: BrainMode
     @Published public var geminiModel: String
-    @Published public var localModel: String
     @Published public var wakeWordEnabled: Bool
     @Published public var wakePhrasesText: String
     @Published public var wakeSensitivity: Double
@@ -93,15 +91,14 @@ public final class ControlCenterViewModel: ObservableObject {
     public var levelProvider: () -> Float = { 0 }
 
     private var refreshTimer: Timer?
+    private var pendingTextCommit: Task<Void, Never>?
 
     public init(settings: PipSettings, keyStore: GeminiKeyStore) {
         self.settings = settings
         self.keyStore = keyStore
         self.hasStoredKey = keyStore.hasKey
         self.allowInternet = settings.allowInternet
-        self.brainMode = settings.brainMode
         self.geminiModel = settings.geminiModel
-        self.localModel = settings.model
         self.wakeWordEnabled = settings.wakeWordEnabled
         self.wakePhrasesText = settings.wakeWordPhrases.joined(separator: ", ")
         self.wakeSensitivity = settings.wakeWordSensitivity
@@ -143,7 +140,9 @@ public final class ControlCenterViewModel: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.micLevel = self.levelProvider()
+                let level = self.levelProvider()
+                // Publishing redraws the whole window, so ignore changes too small to see.
+                if abs(level - self.micLevel) > 0.002 { self.micLevel = level }
             }
         }
     }
@@ -170,13 +169,27 @@ public final class ControlCenterViewModel: ObservableObject {
         }
     }
 
+    /// Saves typed text shortly after the last keystroke, so Return is not needed.
+    public func commitTextSoon() {
+        pendingTextCommit?.cancel()
+        pendingTextCommit = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            self?.persistAndNotify()
+        }
+    }
+
+    /// Saves a still-waiting text edit now (the window is closing).
+    public func commitPendingText() {
+        if pendingTextCommit != nil { persistAndNotify() }
+    }
+
     public func persistAndNotify() {
+        pendingTextCommit?.cancel()
+        pendingTextCommit = nil
         settings.allowInternet = allowInternet
-        settings.brainMode = brainMode
         settings.geminiModel = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? PipSettings.defaultGeminiModel : geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.model = localModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? PipSettings.defaultModel : localModel.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.wakeWordEnabled = wakeWordEnabled
         let parsedPhrases = wakePhrasesText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
         settings.wakeWordPhrases = parsedPhrases.isEmpty ? PipSettings.defaultWakePhrases : parsedPhrases

@@ -141,7 +141,9 @@ public final class AudioRecorder: @unchecked Sendable {
     }
 
     /// Starts continuous low-power capture feeding `ringBuffer` (for hands-free `WakeWordDetector`).
-    public func startContinuous(enableAEC: Bool = true) async throws {
+    /// Echo cancellation stays off: VoiceProcessingIO delivers silence on some Macs, and the engine that
+    /// replaces it keeps its stale format and never calls the tap, leaving Pip deaf.
+    public func startContinuous(enableAEC: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             controlQueue.async {
                 do {
@@ -301,8 +303,15 @@ public final class AudioRecorder: @unchecked Sendable {
         // Realtime tap callback: ZERO heap allocations, ZERO mutex locks on audio path
         var tapZeroCount = 0
         var fallbackDispatched = false
+        PipLog.info("audio engine starting rate=\(format.sampleRate) channels=\(format.channelCount) aec=\(usingAEC)")
+        var tapCount = 0
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             let rms = resampler.convertIntoRing(buffer, ring: ring)
+            tapCount += 1
+            if tapCount == 50 { // one-shot health line, off the audio thread
+                let waiting = ring.availableToRead
+                DispatchQueue.global(qos: .utility).async { PipLog.info("audio tap alive rms=\(rms) unread=\(waiting)") }
+            }
             lvlBox.store(rms)
             if usingAEC && rms == 0 {
                 tapZeroCount += 1

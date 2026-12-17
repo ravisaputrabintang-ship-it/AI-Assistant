@@ -191,14 +191,14 @@ public struct ControlCenterView: View {
                 title: "Automation (Apple Events)",
                 detail: "Optional OS scripting control for volume, Finder, Safari, Notes, and media.",
                 status: vm.permissions.automation,
-                onRequest: { if let u = Permissions.automationSettingsURL { NSWorkspace.shared.open(u) } },
+                onRequest: nil,
                 settingsURL: Permissions.automationSettingsURL
             )
         }
     }
 
     private func permissionRow(title: String, detail: String, status: PermissionSnapshot.Status,
-                               onRequest: @escaping () -> Void, settingsURL: URL?) -> some View {
+                               onRequest: (() -> Void)?, settingsURL: URL?) -> some View {
         HStack(spacing: 12) {
             Circle()
                 .fill(statusColor(status))
@@ -215,7 +215,7 @@ public struct ControlCenterView: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if status != .granted {
+            if status != .granted, let onRequest {
                 Button("Request", action: onRequest)
             }
             if let settingsURL {
@@ -283,6 +283,7 @@ public struct ControlCenterView: View {
                         TextField("pip, hello pip", text: $vm.wakePhrasesText)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { vm.persistAndNotify() }
+                            .onChange(of: vm.wakePhrasesText) { _, _ in vm.commitTextSoon() }
                     }
 
                     HStack {
@@ -366,6 +367,7 @@ public struct ControlCenterView: View {
                         TextField("Canva=Can-vah, Pip=Pip", text: $vm.pronunciationOverridesText)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { vm.persistAndNotify() }
+                            .onChange(of: vm.pronunciationOverridesText) { _, _ in vm.commitTextSoon() }
                     }
                 }
                 .padding(8)
@@ -384,24 +386,12 @@ public struct ControlCenterView: View {
                     Toggle("Allow Internet (Gemini, Live Weather, Search Grounding)", isOn: $vm.allowInternet)
                         .onChange(of: vm.allowInternet) { _, _ in vm.persistAndNotify() }
 
-                    Picker("Routing Mode", selection: $vm.brainMode) {
-                        ForEach(BrainMode.allCases, id: \.self) { m in
-                            Text(m.displayName).tag(m)
-                        }
-                    }
-                    .onChange(of: vm.brainMode) { _, _ in vm.persistAndNotify() }
-
                     HStack {
                         Text("Gemini Model:")
-                        TextField("gemini-3.5-flash-lite", text: $vm.geminiModel)
+                        TextField(PipSettings.defaultGeminiModel, text: $vm.geminiModel)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { vm.persistAndNotify() }
-                    }
-                    HStack {
-                        Text("Local Ollama Model:")
-                        TextField("qwen3-vl:2b-instruct", text: $vm.localModel)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { vm.persistAndNotify() }
+                            .onChange(of: vm.geminiModel) { _, _ in vm.commitTextSoon() }
                     }
 
                     Divider()
@@ -456,6 +446,7 @@ public struct ControlCenterView: View {
                         TextField("Optional (e.g. Jakarta, Tokyo)", text: $vm.manualLocationCity)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { vm.persistAndNotify() }
+                            .onChange(of: vm.manualLocationCity) { _, _ in vm.commitTextSoon() }
                     }
                 }
                 .padding(8)
@@ -486,6 +477,7 @@ public struct ControlCenterView: View {
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 110)
                                 .onSubmit { vm.persistAndNotify() }
+                                .onChange(of: vm.customAccentHex) { _, _ in vm.commitTextSoon() }
                             ForEach(["#3B82F6", "#10B981", "#8B5CF6", "#F43F5E", "#F59E0B"], id: \.self) { hex in
                                 let rgb = PipThemePalette.rgb(fromHex: hex) ?? PipRGB(0.23, 0.51, 0.96)
                                 Circle()
@@ -541,10 +533,10 @@ public struct ControlCenterView: View {
 
             GroupBox("Active NetworkPolicy Allowlist") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Loopback (127.0.0.1 / localhost): Always allowed for Ollama")
+                    Text("Loopback (127.0.0.1 / localhost): this Mac only")
                         .font(.caption.monospaced())
                     if vm.permittedHosts.isEmpty {
-                        Text("External HTTPS hosts: NONE (Offline-only mode enforced)")
+                        Text("External HTTPS hosts: NONE (Allow Internet is off)")
                             .font(.caption.monospaced()).foregroundStyle(.green)
                     } else {
                         ForEach(vm.permittedHosts, id: \.self) { host in
@@ -625,6 +617,9 @@ public final class ControlCenterWindowController: NSObject, NSWindowDelegate {
 
     public func show(section: ControlCenterSection? = nil) {
         if let section { viewModel.selectedSection = section }
+        // Become a regular app before the window exists. A window made by a menu-bar-only app floats over
+        // other apps' full-screen spaces, where its dropdown menus never open.
+        NSApp.setActivationPolicy(.regular)
         if window == nil {
             let win = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 820, height: 580),
@@ -639,10 +634,9 @@ public final class ControlCenterWindowController: NSObject, NSWindowDelegate {
             win.center()
             self.window = win
         }
-        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
-        viewModel.refreshAll()
+        viewModel.startLiveRefresh()
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
@@ -650,6 +644,7 @@ public final class ControlCenterWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        viewModel.commitPendingText()
         viewModel.stopLiveRefresh()
         NSApp.setActivationPolicy(.accessory)
     }

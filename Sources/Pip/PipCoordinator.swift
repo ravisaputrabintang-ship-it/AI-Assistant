@@ -20,7 +20,6 @@ final class PipCoordinator {
     let macController = MacController()
     let stopWatcher = StopWatcher()
     let recorder = AudioRecorder()
-    let ollama = OllamaClient()
     let network = NetworkWatcher()
     let locationProvider = CoreLocationProvider()
     let companionServer = PipCompanionServer()
@@ -40,7 +39,7 @@ final class PipCoordinator {
 
     private var activeHotkey: HotkeyChoice?
     private var chooser = BrainChooser()
-    private var keeper = LocalModelKeeper()
+    private var echoGuard = EchoGuard()
     private var history = ChatHistory()
     private var controlSession: ControlSession?
     private var controlEndedAt: ContinuousClock.Instant?
@@ -59,12 +58,12 @@ final class PipCoordinator {
     private var sttTask: Task<Void, Never>?
     private var answerTask: Task<Void, Never>?
     private var captureTask: Task<Screenshot?, Never>?
-    private var prewarmTask: Task<Void, Never>?
     private var currentAnswerOnline = false
     private var askedForScreen = false
     private var openedScreenSettings = false
     private var openedAccessibilitySettings = false
     private var activeToolTakeoverReason: String?
+    private var planApproval = PlanApproval()
 
     var onStatusChanged: ((_ state: String, _ hotkeyLabel: String, _ brainLabel: String) -> Void)?
     var onIconActiveChanged: ((Bool) -> Void)?
@@ -75,13 +74,13 @@ final class PipCoordinator {
     init() {
         let s = self.settings
         self.weatherService = WeatherService(
-            internetAllowed: { s.allowInternet && s.brainMode != .localOnly },
+            internetAllowed: { s.allowInternet },
             weatherEnabled: { s.weatherEnabled }
         )
         self.locationService = LocationService(
             osProvider: locationProvider,
             weatherService: weatherService,
-            internetAllowed: { s.allowInternet && s.brainMode != .localOnly },
+            internetAllowed: { s.allowInternet },
             ipFallbackEnabled: { s.ipGeolocationFallback },
             manualCity: { s.manualLocationCity }
         )
@@ -161,7 +160,7 @@ final class PipCoordinator {
         network.start { [weak self] up in
             Task { @MainActor [weak self] in
                 if !up { self?.controlSession?.stop("offline") }
-                self?.syncLocalModel(up ? "network up" : "network down")
+                if let self { self.emitStatus(self.lastState) }
             }
         }
 
@@ -203,12 +202,17 @@ final class PipCoordinator {
 
     // MARK: Settings & Control Center Integration
 
+    private var appliedLoginItem: Bool?
+
     func applySettingsChanged() {
         overlay.applyAppearance()
         recorder.setInputDevice(uid: settings.inputDeviceUID)
         ttsRouter.applyConfig(settings.ttsConfig)
-        _ = loginItemManager.setEnabled(settings.autoStartOnLogin)
-        syncLocalModel("settings changed")
+        // Asking macOS about the login item is slow; a slider drag must not repeat it.
+        if appliedLoginItem != settings.autoStartOnLogin {
+            appliedLoginItem = settings.autoStartOnLogin
+            _ = loginItemManager.setEnabled(settings.autoStartOnLogin)
+        }
         emitStatus(lastState)
     }
 
@@ -246,7 +250,9 @@ final class PipCoordinator {
     }
 
     func previewVoice(_ text: String) {
+        PipLog.info("voice preview online=\(chooseBrain() == .online) provider=\(settings.ttsProvider.rawValue)")
         ttsRouter.stop()
+        echoGuard.recordSpoken(text, at: Date())
         ttsRouter.enqueue(text, languageCode: "en")
     }
 
@@ -263,7 +269,6 @@ final class PipCoordinator {
         } else if keyStore.hasKey {
             settings.allowInternet = true
             PipLog.info("allow internet on")
-            syncLocalModel("internet on")
             emitStatus(lastState)
         } else {
             openKeyWindow()
@@ -279,14 +284,12 @@ final class PipCoordinator {
             emitStatus("idle")
             overlay.show(lastAnswerPhase ?? .message("Internet off — answer stopped."), hideAfter: 4)
         }
-        syncLocalModel("internet off")
         emitStatus(lastState)
     }
 
     func onAPIKeySaved(turnOnInternet: Bool) {
         chooser = BrainChooser()
         if turnOnInternet { settings.allowInternet = true }
-        syncLocalModel("key saved")
         emitStatus(lastState)
     }
 
@@ -394,8 +397,8 @@ final class PipCoordinator {
 
     private func startWakeWordIfReady() {
         guard settings.wakeWordEnabled, Permissions.microphone() == .granted, let rec = recognizer else { return }
-        let scorer = WhisperWakeWordScorer(engine: rec.engine)
         let s = settings
+        let scorer = DebugAudioWakeScorer(base: WhisperWakeWordScorer(engine: rec.engine), enabled: { s.debugMode })
         let player = pcmPlayer
         let detector = WakeWordDetector(
             ringBuffer: recorder.ringBuffer,
@@ -411,7 +414,7 @@ final class PipCoordinator {
         let audioRec = recorder
         Task { [weak self] in
             do {
-                try await audioRec.startContinuous(enableAEC: true)
+                try await audioRec.startContinuous()
                 await detector.start { [weak self] event in
                     Task { @MainActor [weak self] in
                         self?.handleWakeWordEvent(event)
@@ -452,19 +455,11 @@ final class PipCoordinator {
             emitStatus("listening")
             overlay.show(.listening(wakePhrase: phrase))
             startSpeculativeCapture()
-        case .commandCaptured(let clip, let preParsed):
+        case .commandCaptured(let clip):
             onIconActiveChanged?(false)
             releasedAt = .now
             turnID &+= 1
-            let activeTurn = turnID
-            if let preParsed, !preParsed.isEmpty {
-                let lang = TextLanguage.hypotheses(preParsed, preferred: settings.preferredLanguages)
-                    .max(by: { $0.value < $1.value })?.key ?? "en"
-                let t = Transcript(text: preParsed, language: lang, overridden: false, noSpeechProb: 0, topLanguages: [(lang, 1.0)], ms: 0)
-                answer(t, turnID: activeTurn)
-            } else {
-                transcribe(AudioMath.trimSilence(clip), turnID: activeTurn, stripWakePrefix: true)
-            }
+            transcribe(AudioMath.trimSilence(clip), turnID: turnID, stripWakePrefix: true)
         case .timedOut:
             onIconActiveChanged?(false)
             emitStatus("idle")
@@ -578,11 +573,13 @@ final class PipCoordinator {
         let wakePhrases = settings.wakeWordPhrases
         let home = LanguageCheck.homeLanguage(systemLanguages: Locale.preferredLanguages, preferred: preferred)
         let rms = AudioMath.rms(clip.samples[...])
+        let handsFree = stripWakePrefix
 
         sttTask?.cancel()
         sttTask = Task { @MainActor [weak self] in
             var phase = BubblePhase.message("Sorry, I didn't catch that.")
             var heard: Transcript?
+            var wasEcho = false
             do {
                 if var t = try await recognizer.recognizeAsync(clip, preferred: preferred, home: home) {
                     if stripWakePrefix, let matched = WakePhraseMatcher.match(t.text, phrases: wakePhrases),
@@ -591,6 +588,10 @@ final class PipCoordinator {
                     }
                     if MadeUpPhraseFilter.isNonSpeech(t.text) || MadeUpPhraseFilter.isLikelyMadeUp(t.text, rms: rms) {
                         PipLog.info("stt dropped non-speech/hallucination chars=\(t.text.count) ms=\(t.ms)")
+                    } else if handsFree, let self, self.echoGuard.isEcho(t.text, now: Date()) {
+                        // A hands-free capture that is only Pip's own voice coming back through the microphone.
+                        PipLog.info("stt dropped echo of Pip's own voice chars=\(t.text.count) ms=\(t.ms)")
+                        wasEcho = true
                     } else {
                         PipLog.info("stt lang=\(t.language) chars=\(t.text.count) ms=\(t.ms)")
                         PipLog.debug("transcript: \(t.text)")
@@ -610,6 +611,9 @@ final class PipCoordinator {
             self.sttTask = nil
             if let heard {
                 self.answer(heard, turnID: id)
+            } else if wasEcho {
+                self.emitStatus("idle")
+                self.overlay.hide()
             } else {
                 self.emitStatus("idle")
                 self.overlay.show(phase, hideAfter: 3)
@@ -623,22 +627,19 @@ final class PipCoordinator {
         let language = LanguageInfo.englishName(for: t.language)
         emitStatus("thinking")
         overlay.show(.thinking(language: language))
-        let localModel = settings.model
-        let capture = captureTask, prewarm = prewarmTask
+        let capture = captureTask
         lastAnswerPhase = nil
         firstAudioLogged = false
         let past = history.messages()
         let unclear = PromptBuilder.isUnclear(confidence: t.confidence)
         let brain = chooseBrain()
-        let online = brain == .online
-        currentAnswerOnline = online
-        PipLog.info("turn=\(id) brain=\(online ? "online" : "local") lang=\(t.language)")
+        currentAnswerOnline = brain == .online
+        PipLog.info("turn=\(id) brain=\(brain == .online ? "online" : "unavailable") lang=\(t.language)")
 
         answerTask?.cancel()
         answerTask = Task { @MainActor [weak self] in
             guard let self, self.turnID == id else { return }
             let turnStarted = ContinuousClock.now
-            if !online { await prewarm?.value }
 
             // 1. Capture rich active window context (app, web-app category, window title, focused field) off @MainActor
             let windowCtx = await self.driver.currentWindowContext(fallbackApp: self.questionTarget)
@@ -648,6 +649,7 @@ final class PipCoordinator {
             // 2. Atomic OS local fast-path (<50 ms, zero LLM round-trip, works offline too)
             if let fastCall = plan.localFastPath {
                 let (res, _) = await self.executeToolWithPolicy(fastCall, windowContext: windowCtx)
+                if self.turnID == id { self.stopWatcher.stop() }
                 guard self.turnID == id, !Task.isCancelled else { return }
                 if let perm = res.missingPermission {
                     self.handleMissingPermission(perm, summary: res.summary, usedFallback: res.usedFallback)
@@ -665,6 +667,12 @@ final class PipCoordinator {
                 ))
                 self.answerTask = nil
                 self.emitStatus(self.ttsRouter.isSpeaking ? "speaking" : "idle")
+                return
+            }
+
+            // Everything below needs Gemini. Without it, say why instead of staying silent.
+            if case .unavailable(let reason) = brain {
+                self.reportUnavailable(OfflineNotice.message(reason: reason), reason: reason)
                 return
             }
 
@@ -695,54 +703,31 @@ final class PipCoordinator {
 
             // 4. Retain speculative screenshot on any visual/canvas/UI-control turn (not just spreadsheets)
             if shot != nil {
-                if online {
-                    if plan.attachScreenshot {
-                        self.overlay.show(.looking(language: language))
-                    } else {
-                        shot = nil
-                    }
+                if plan.attachScreenshot {
+                    self.overlay.show(.looking(language: language))
                 } else {
-                    if plan.attachScreenshot {
-                        self.overlay.show(.looking(language: language))
-                    } else {
-                        let (needed, how, ms) = await ScreenRouterClient.needsScreen(client: self.ollama, model: localModel, question: t.text)
-                        PipLog.info("route screen=\(needed ? "yes" : "no") by=\(how) \(ms)ms")
-                        if needed { self.overlay.show(.looking(language: language)) } else { shot = nil }
-                    }
+                    shot = nil
                 }
             }
 
             guard self.turnID == id, !Task.isCancelled else { return }
 
-            if online {
-                let fellBack = await self.runOnlineToolLoop(
-                    transcript: t, language: language, history: past, shot: shot,
-                    envelope: envelope, plan: plan, windowContext: windowCtx,
-                    unclear: unclear, turnID: id, started: turnStarted
-                )
-                guard fellBack, self.turnID == id, !Task.isCancelled else { return }
-            }
-
-            // Offline / Local fallback path
-            let canPaste = ActionIntent.looksLikeDoRequest(t.text)
-            let localMsgs = PromptBuilder.messages(
-                history: past, userText: t.text, languageName: language,
-                imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
-                canPaste: canPaste, context: envelope
+            await self.runOnlineToolLoop(
+                transcript: t, language: language, history: past, shot: shot,
+                envelope: envelope, plan: plan, windowContext: windowCtx,
+                unclear: unclear, turnID: id, started: turnStarted
             )
-            await self.answerLocally(localMsgs, model: localModel, transcript: t, language: language,
-                                     canPaste: canPaste, turnID: id, started: turnStarted)
         }
     }
 
     /// Runs Gemini with native Function Calling + Google Search Grounding + multi-turn direct tool execution.
     /// Automatically arms hardware `Esc`/takeover `StopWatcher` during stateful UI control loops.
-    /// Returns true if the turn should fall back to Ollama local model.
     private func runOnlineToolLoop(transcript t: Transcript, language: String, history past: [ChatMessage],
                                    shot: Screenshot?, envelope: ContextEnvelope,
                                    plan: TurnRoutingPlan, windowContext: ActiveWindowContext?,
-                                   unclear: Bool, turnID id: UInt64, started: ContinuousClock.Instant) async -> Bool {
-        let gemini = geminiClient()
+                                   unclear: Bool, turnID id: UInt64, started: ContinuousClock.Instant) async {
+        var gemini = geminiClient()
+        var usingBackup = settings.geminiModel == PipSettings.backupGeminiModel || chooser.primaryQuotaActive(now: Date())
         let baseMessages = PromptBuilder.messages(
             history: past, userText: t.text, languageName: language,
             imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
@@ -758,16 +743,17 @@ final class PipCoordinator {
         var toolCount = 0
         var firstTokenMs: Int?
         var gotAnyText = false
-        var watcherArmed = false
         var permissionStopMessage: String?
         activeToolTakeoverReason = nil
+        var lastFailure: String?
+        var end = ToolLoopEnd.finished
         defer {
-            if watcherArmed { stopWatcher.stop() }
+            if self.turnID == id { stopWatcher.stop() }
         }
 
         let maxToolRounds = 8
         outerLoop: for round in 0..<maxToolRounds {
-            guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return false }
+            guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return }
             var roundCalls: [ToolCall] = []
             var roundGotOutput = false
             var attempt = 1
@@ -782,7 +768,7 @@ final class PipCoordinator {
                         extraTurns: extraTurns,
                         maxOutputTokens: GeminiProtocol.toolOutputCap
                     ) {
-                        guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return false }
+                        guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return }
                         roundGotOutput = true
                         switch event {
                         case .text(let piece):
@@ -805,54 +791,61 @@ final class PipCoordinator {
                         }
                     }
                     chooser.recordSuccess()
+                    end = .finished
                     break retryLoop
                 } catch is CancellationError {
-                    return false
+                    return
                 } catch {
                     if gotAnyText || round > 0 {
                         PipLog.info("online tool loop ended mid-turn: \(error)")
+                        end = .connectionLost
                         break retryLoop
                     }
-                    guard let failure = FallbackRule.failure(for: error) else { return false }
+                    guard let failure = FallbackRule.failure(for: error) else { return }
+                    if failure == .quota, !usingBackup {
+                        PipLog.info("gemini quota used up; switching to \(PipSettings.backupGeminiModel)")
+                        usingBackup = true
+                        chooser.recordPrimaryQuota(at: Date())
+                        gemini = geminiClient(model: PipSettings.backupGeminiModel)
+                        continue retryLoop
+                    }
                     switch FallbackRule.afterFailure(failure, attempt: attempt, stillOnline: chooseBrain() == .online) {
                     case .retry:
                         PipLog.info("brain=online retry reason=\(failure.logReason) attempt=\(attempt + 1)")
                         attempt += 1
-                    case .local(let backoff):
+                    case .unavailable(let backoff):
+                        let notice: String
+                        if case .unavailable(let why) = chooseBrain(), why != "backoff" {
+                            notice = OfflineNotice.message(reason: why)
+                        } else {
+                            notice = OfflineNotice.message(for: failure)
+                        }
                         if backoff { chooser.recordFailure(failure, at: Date()) }
-                        syncLocalModel("gemini failed")
-                        return true
+                        reportUnavailable(notice, reason: failure.logReason)
+                        return
                     case .giveUp:
                         answerTask = nil
                         emitStatus("idle")
                         overlay.show(.message("Gemini didn't answer. Try again in a moment."), hideAfter: 6)
-                        return false
+                        return
                     }
                 }
             }
 
             guard roundGotOutput || !roundCalls.isEmpty else { break }
             if roundCalls.isEmpty { break }
+            if round == maxToolRounds - 1 { end = .stepLimit }
 
             // Execute each tool call cleanly through ExecutionPolicy (Tiers 0-3)
+            var ranCalls: [ToolCall] = []
+            var results: [ToolExecutionResult] = []
+            var screenshots: [[String: Any]] = []
             for call in roundCalls {
-                guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return false }
-
-                // Arm hardware Esc / user-takeover kill-switch before running stateful GUI input tools
-                if !watcherArmed, let tool = ToolName(rawValue: call.name), tool.baseTier == .tier2StatefulUI {
-                    watcherArmed = stopWatcher.start(allowSecureFallback: true) { [weak self] reason in
-                        guard let self, self.turnID == id else { return }
-                        PipLog.info("direct tool loop stopped by user takeover reason=\(reason)")
-                        self.activeToolTakeoverReason = reason
-                        self.answerTask?.cancel()
-                        self.ttsRouter.stop()
-                        self.overlay.show(.message("Stopped."), hideAfter: 2.5)
-                        self.emitStatus("idle")
-                    }
-                }
+                guard self.turnID == id, !Task.isCancelled, activeToolTakeoverReason == nil else { return }
 
                 toolCount += 1
                 let (result, freshShot) = await executeToolWithPolicy(call, windowContext: windowContext)
+                lastFailure = result.succeeded || result.usedFallback ? nil : result.summary
                 if let perm = result.missingPermission {
                     handleMissingPermission(perm, summary: result.summary, usedFallback: result.usedFallback)
                     if !result.succeeded && !result.usedFallback {
@@ -860,9 +853,10 @@ final class PipCoordinator {
                         break outerLoop
                     }
                 }
-                extraTurns.append(contentsOf: GeminiProtocol.toolTurnPair(call: call, result: result))
+                ranCalls.append(call)
+                results.append(result)
                 if let freshShot {
-                    extraTurns.append([
+                    screenshots.append([
                         "role": "user",
                         "parts": [
                             ["inlineData": ["mimeType": "image/jpeg", "data": freshShot.base64]],
@@ -871,9 +865,11 @@ final class PipCoordinator {
                     ])
                 }
             }
+            extraTurns.append(contentsOf: GeminiProtocol.toolTurns(calls: ranCalls, results: results))
+            extraTurns.append(contentsOf: screenshots)
         }
 
-        guard self.turnID == id, activeToolTakeoverReason == nil else { return false }
+        guard self.turnID == id, activeToolTakeoverReason == nil else { return }
 
         // Finish turn cleanly
         if let permMsg = permissionStopMessage {
@@ -890,11 +886,12 @@ final class PipCoordinator {
                 Task {
                     await companionServer.broadcast(CompanionRPCMessage(type: "status", payload: ["answer": visible]))
                 }
-            } else if toolCount > 0 {
-                let doneMsg = "Done."
-                lastAnswerPhase = .message(doneMsg)
-                overlay.show(.message(doneMsg), hideAfter: 4)
-                speak(doneMsg, languageCode: t.language)
+            }
+            if let note = ToolLoopOutcome.closingMessage(replyText: visible, toolCount: toolCount,
+                                                         lastFailure: lastFailure, end: end) {
+                lastAnswerPhase = .message(note)
+                overlay.show(.message(note), hideAfter: 8)
+                speak(note, languageCode: "en")
             }
         }
         PipLog.recordLatency(LatencyRecord(
@@ -908,9 +905,9 @@ final class PipCoordinator {
         emitStatus(ttsRouter.isSpeaking ? "speaking" : "idle")
         if !ttsRouter.isSpeaking {
             let hideDelay = settings.panelAutoHideSeconds
-            overlay.show(lastAnswerPhase ?? .message("Done."), hideAfter: hideDelay > 0 ? hideDelay : nil)
+            overlay.show(lastAnswerPhase ?? .message(""), hideAfter: hideDelay > 0 ? hideDelay : nil)
         }
-        return false
+        return
     }
 
     /// Evaluates `ExecutionPolicy` (Tier 0–3, context-aware DestructiveActionGate) and runs weather, location, or macOS automation tools.
@@ -918,27 +915,8 @@ final class PipCoordinator {
         overlay.show(.runningTool(name: call.name, detail: call.stringArg("target") ?? call.stringArg("app_name") ?? call.stringArg("city") ?? "Working…"))
         PipLog.info("tool invoke name=\(call.name)")
 
-        let preflight = await driver.preflightFacts(for: call)
-        let verdict = ExecutionPolicy.evaluate(
-            call: call,
-            mode: settings.executionMode,
-            windowContext: windowContext,
-            focusSecurity: preflight.focus,
-            clickedLabel: preflight.clickedLabel
-        )
-
-        switch verdict {
-        case .block(let reason):
-            PipLog.info("tool blocked name=\(call.name)")
-            return (ToolExecutionResult(callID: call.id, toolName: call.name, succeeded: false, summary: reason), nil)
-        case .requireConfirmation(let reason):
-            let actionDesc = call.stringArg("proposed_action") ?? call.stringArg("target") ?? call.name
-            let approved = await askConfirmation(title: "Pip needs your OK", reason: reason, action: actionDesc)
-            guard approved else {
-                return (ToolExecutionResult(callID: call.id, toolName: call.name, succeeded: false, summary: "User cancelled this action."), nil)
-            }
-        case .allowDirect:
-            break
+        if let refusal = await gate(call, windowContext: windowContext) {
+            return (refusal, nil)
         }
 
         // Route weather & location tools to PipServices, settings to UI, OS/UI tools to MacAutomationDriver
@@ -984,6 +962,71 @@ final class PipCoordinator {
         }
     }
 
+    /// Policy check, the user's approval and the Esc stop switch. Returns why the call must not run, or nil.
+    private func gate(_ call: ToolCall, windowContext: ActiveWindowContext?) async -> ToolExecutionResult? {
+        let id = turnID
+        func refuse(_ why: String, permission: MissingPermissionKind? = nil) -> ToolExecutionResult {
+            ToolExecutionResult(callID: call.id, toolName: call.name, succeeded: false,
+                                summary: why, missingPermission: permission)
+        }
+        func evaluate() async -> PolicyVerdict {
+            let preflight = await driver.preflightFacts(for: call)
+            return ExecutionPolicy.evaluate(call: call, mode: settings.executionMode, windowContext: windowContext,
+                                            focusSecurity: preflight.focus, clickedLabel: preflight.clickedLabel)
+        }
+
+        var asked = false
+        let action = call.stringArg("proposed_action") ?? call.stringArg("target")
+            ?? call.stringArg("text").map { ControlText.clip($0, limit: 120) } ?? call.name
+        switch await evaluate() {
+        case .block(let reason):
+            PipLog.info("tool blocked name=\(call.name)")
+            return refuse(reason)
+        case .requireConfirmation(let reason):
+            asked = true
+            guard await askConfirmation(title: "Pip needs your OK", reason: reason, action: action) else {
+                return refuse("User cancelled this action.")
+            }
+        case .requirePlanApproval(let reason):
+            if let earlier = planApproval.answer(turn: id) {
+                guard earlier else { return refuse("User cancelled typing and clicking for this request.") }
+            } else {
+                asked = true
+                let app = windowContext?.appName ?? questionTarget?.localizedName ?? "this app"
+                let ok = await askConfirmation(
+                    title: "Pip wants to work in \(app)", reason: reason, action: action,
+                    note: "Do it covers this request. Sending or deleting still asks. Esc stops.")
+                if turnID == id { planApproval.record(ok, turn: id) }
+                guard ok else { return refuse("User cancelled typing and clicking for this request.") }
+            }
+        case .allowDirect:
+            break
+        }
+        guard turnID == id, !Task.isCancelled else { return refuse("Stopped.") }
+        // The focused field can change while the panel is open.
+        if asked, case .block(let reason) = await evaluate() { return refuse(reason) }
+
+        if ToolName(rawValue: call.name)?.baseTier == .tier2StatefulUI, !stopWatcher.isArmed {
+            guard Permissions.accessibilityGranted() else {
+                return refuse("I need Accessibility access to control the screen.", permission: .accessibility)
+            }
+            let armed = stopWatcher.start(allowSecureFallback: true) { [weak self] reason in
+                guard let self, self.turnID == id else { return }
+                PipLog.info("direct tool loop stopped by user takeover reason=\(reason)")
+                self.activeToolTakeoverReason = reason
+                self.answerTask?.cancel()
+                self.ttsRouter.stop()
+                self.overlay.show(.message("Stopped."), hideAfter: 2.5)
+                self.emitStatus("idle")
+            }
+            guard armed else {
+                PipLog.error("stop watcher failed to arm; action refused name=\(call.name)")
+                return refuse("I didn't do it: the Esc stop switch couldn't turn on.")
+            }
+        }
+        return nil
+    }
+
     private func handleMissingPermission(_ kind: MissingPermissionKind, summary: String, usedFallback: Bool) {
         PipLog.info("missing permission kind=\(kind.rawValue) fallback=\(usedFallback)")
         overlay.show(.message(summary), hideAfter: 7)
@@ -1011,94 +1054,27 @@ final class PipCoordinator {
         }
     }
 
-    private func askConfirmation(title: String, reason: String, action: String) async -> Bool {
+    private func askConfirmation(title: String, reason: String, action: String,
+                                 note: String = "Do it runs this step. Cancel or Esc skips it.") async -> Bool {
+        stopWatcher.stop() // otherwise the click or Esc on this panel reads as a takeover
         speak(reason, languageCode: "en")
         return await withCheckedContinuation { cont in
             controlPanel.show(
                 title: title,
                 lines: [reason, "Action: \(action)"],
-                note: "Do it runs this step. Cancel or Esc skips it.",
+                note: note,
                 numbered: false
             ) { cont.resume(returning: $0) }
         }
     }
 
-    // MARK: Local Ollama Fallback Path
-
-    private func answerLocally(_ messages: [ChatMessage], model: String, transcript t: Transcript,
-                               language: String, canPaste: Bool, turnID id: UInt64,
-                               started: ContinuousClock.Instant) async {
-        let request = ChatRequest(model: model, messages: messages, options: ChatOptions(num_predict: 450))
-        var reply = ""
-        var splitter = SentenceSplitter()
-        var looped = false
-        do {
-            for try await chunk in ollama.chat(request) {
-                guard self.turnID == id, !Task.isCancelled else { return }
-                guard let piece = chunk.message?.content, !piece.isEmpty else { continue }
-                reply += piece
-                if RepetitionGuard.isLooping(reply) { looped = true; break }
-                let phase = BubblePhase.answer(text: AnswerText.visible(reply), language: language,
-                                               heard: t.text, brain: "local")
-                lastAnswerPhase = phase
-                overlay.show(phase)
-                for s in splitter.consume(piece) { speak(s, languageCode: t.language) }
-            }
-            guard self.turnID == id, !Task.isCancelled else { return }
-            if let rest = splitter.finish(), !looped { speak(rest, languageCode: t.language) }
-            history.record(user: t.text, assistant: AnswerText.visible(reply))
-            answerTask = nil
-            emitStatus(ttsRouter.isSpeaking ? "speaking" : "idle")
-            if !ttsRouter.isSpeaking {
-                let hideDelay = settings.panelAutoHideSeconds
-                overlay.show(lastAnswerPhase ?? .message(""), hideAfter: hideDelay > 0 ? hideDelay : nil)
-            }
-            if canPaste, !looped, let pasteText = ControlProtocol.paste(fromReply: reply) {
-                if settings.executionMode == .direct {
-                    _ = await driver.textInjector.inject(pasteText, into: questionTarget, preferTabularPaste: true)
-                    overlay.show(.message("Inserted into active app."), hideAfter: 4)
-                } else {
-                    let ok = await askConfirmation(title: "Insert into \(questionTarget?.localizedName ?? "App")?",
-                                                   reason: ControlText.pasteRows(pasteText).joined(separator: " | "),
-                                                   action: "inject_text")
-                    if ok {
-                        _ = await driver.textInjector.inject(pasteText, into: questionTarget, preferTabularPaste: true)
-                    }
-                }
-            }
-        } catch is CancellationError {
-            return
-        } catch {
-            guard self.turnID == id, !Task.isCancelled else { return }
-            answerTask = nil
-            let msg = (error as? OllamaError)?.userMessage ?? error.localizedDescription
-            PipLog.error("local answer failed: \(msg)")
-            emitStatus("idle")
-            overlay.show(.message(msg), hideAfter: 7)
-        }
-    }
-
-    // MARK: Speculative Capture & Local Model Memory Keeper
+    // MARK: Speculative Capture
 
     private func startSpeculativeCapture() {
         captureTask?.cancel()
-        prewarmTask?.cancel()
 
         if let rec = recognizer {
             Task.detached(priority: .utility) { _ = await rec.wakeAsync() }
-        }
-        let brain = chooseBrain()
-        if brain != .online {
-            _ = keeper.update(for: brain)
-            let client = ollama, model = settings.model
-            prewarmTask = Task {
-                var warm = PromptBuilder.messages(history: [], userText: "", languageName: "English",
-                                                  imageBase64: nil, placement: .afterImage)
-                warm[warm.count - 1].content = ""
-                _ = try? await { for try await _ in client.chat(ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))) {} }()
-            }
-        } else {
-            syncLocalModel("online")
         }
 
         guard Permissions.screenRecordingGranted() else {
@@ -1116,28 +1092,17 @@ final class PipCoordinator {
         }
     }
 
-    func syncLocalModel(_ why: String) {
-        guard let action = keeper.update(for: chooseBrain()) else { return }
-        switch action {
-        case .load:
-            let client = ollama, model = settings.model
-            Task { @MainActor [weak self] in
-                guard await client.isRunning() else { self?.keeper.markUnknown(); return }
-                var opts = ChatOptions(num_predict: 1); opts.temperature = 0
-                do {
-                    for try await _ in client.chat(ChatRequest(model: model, messages: [ChatMessage(role: "user", content: "hi")], options: opts)) {}
-                } catch { self?.keeper.markUnknown() }
-            }
-        case .unload:
-            let client = ollama, model = settings.model
-            Task { @MainActor [weak self] in
-                do { try await client.unload(model: model) } catch { self?.keeper.markUnknown() }
-            }
-        }
+    /// Tells the user Gemini can't answer, aloud and on the panel, and ends the turn.
+    private func reportUnavailable(_ message: String, reason: String) {
+        PipLog.info("answer unavailable reason=\(reason)")
+        answerTask = nil
+        lastAnswerPhase = .message(message)
+        overlay.show(.message(message), hideAfter: 8)
+        speak(message, languageCode: "en")
+        emitStatus(ttsRouter.isSpeaking ? "speaking" : "idle")
     }
 
     func chooseBrain() -> Brain {
-        if settings.brainMode == .localOnly { return .local(reason: "local-only-setting") }
         let allowed = settings.allowInternet
         return chooser.choose(internetAllowed: allowed, hasKey: allowed && keyStore.hasKey,
                               networkUp: network.isUp, now: Date())
@@ -1145,14 +1110,15 @@ final class PipCoordinator {
 
     var brainStatus: String {
         if chooser.lastFailure == .keyRejected { return "Gemini key not accepted" }
-        return chooseBrain() == .online ? "online (Gemini)" : "local"
+        return chooseBrain() == .online ? "online (Gemini)" : "offline"
     }
 
-    private func geminiClient() -> GeminiClient {
+    private func geminiClient(model: String? = nil) -> GeminiClient {
         let ks = self.keyStore
         let s = self.settings
-        return GeminiClient(model: s.geminiModel, key: { ks.load() },
-                            internetAllowed: { s.allowInternet && s.brainMode != .localOnly },
+        let chosen = model ?? (chooser.primaryQuotaActive(now: Date()) ? PipSettings.backupGeminiModel : s.geminiModel)
+        return GeminiClient(model: chosen, key: { ks.load() },
+                            internetAllowed: { s.allowInternet },
                             session: geminiSession)
     }
 
@@ -1160,16 +1126,18 @@ final class PipCoordinator {
         sttTask?.cancel(); sttTask = nil
         answerTask?.cancel(); answerTask = nil
         captureTask?.cancel(); captureTask = nil
-        prewarmTask?.cancel(); prewarmTask = nil
         isTranscribing = false
         ttsRouter.stop()
         ttsRouter.setDuckingGain(1.0, rampMs: 0)
+        stopWatcher.stop()
         Task { await wakeDetector?.setTTSActive(false) }
     }
 
     private func speak(_ piece: String, languageCode: String) {
         let clean = AnswerText.spoken(piece)
-        if !clean.isEmpty { ttsRouter.enqueue(clean, languageCode: languageCode) }
+        guard !clean.isEmpty else { return }
+        echoGuard.recordSpoken(clean, at: Date())
+        ttsRouter.enqueue(clean, languageCode: languageCode)
     }
 
     private func screenPermissionMissing() {

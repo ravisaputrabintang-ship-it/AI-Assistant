@@ -308,7 +308,7 @@ enum UpgradeChecks {
             defer { defaults.removePersistentDomain(forName: suite) }
             let s = PipSettings(defaults: defaults)
             expectEqual(s.panelAnchor, .topCenter, "defaultPanelAnchorTopCenter")
-            expectEqual(s.executionMode, .direct, "defaultExecutionDirect")
+            expectEqual(s.executionMode, .confirmMultiStep, "defaultExecutionAsks")
             expectEqual(s.ttsProvider, .auto, "defaultTTSAuto")
             expectEqual(s.theme, .pipGold, "defaultThemePipGold")
 

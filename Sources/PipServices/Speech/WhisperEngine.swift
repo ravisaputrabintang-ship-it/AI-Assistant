@@ -49,7 +49,7 @@ public final class WhisperEngine: @unchecked Sendable {
     }
 
     public static let detectionAudioContext: Int32 = 512
-    public static let wakeAudioContext: Int32 = 128
+    public static let wakeAudioContext: Int32 = 512
 
     public init(modelPath: String, threads: Int = 4,
                 vadModelPath: String? = AppPaths.modelsDir().appendingPathComponent(SileroVAD.modelFileName).path) throws {
@@ -171,7 +171,7 @@ public final class WhisperEngine: @unchecked Sendable {
         }
     }
 
-    /// Fast short-window transcription (~150–250 ms) with wake-phrase prompt biasing (`"Pip, Hello Pip"`)
+    /// Fast short-window transcription (~650 ms on M1; below 512 frames the text turns into repeated garbage) with wake-phrase prompt biasing (`"Pip, Hello Pip"`)
     /// and tight `single_segment` + `max_tokens = 16` bounds to confirm wake phrases quickly at low CPU.
     public func transcribeWakeWindowAsync(_ samples: [Float],
                                           phrases: [String] = PipSettings.defaultWakePhrases) async -> String? {

@@ -18,6 +18,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let settings = coordinator.settings
+        settings.migrateExecutionModeToAsk()
+        settings.migrateGeminiModelToFlashLite()
+        settings.removeRetiredLocalModelKeys()
         PipLog.debugEnabled = { settings.debugMode }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
         PipLog.info("Pip \(version) started pid=\(getpid()) debug=\(settings.debugMode)")
@@ -45,11 +48,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !settings.hasCompletedOnboarding {
             showOnboardingWizard()
+        } else if !Self.launchedAsLoginItem {
+            openControlCenter()
         }
+    }
+
+    /// Opening Pip again (Spotlight, Finder) must show something: it has no Dock icon or main window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        PipLog.info("reopen requested")
+        controlCenter?.show(section: .overview)
+        return false
+    }
+
+    /// True when macOS started Pip at login, where opening a window would be in the way.
+    private static var launchedAsLoginItem: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        return event?.eventID == AEEventID(kAEOpenApplication)
+            && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         coordinator.shutdown()
+        // Exit now: ggml's Metal cleanup aborts in exit() while the speech models are still loaded.
+        UserDefaults.standard.synchronize()
+        _exit(0)
     }
 
     private func setUpControlCenter() {

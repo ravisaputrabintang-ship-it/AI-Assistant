@@ -70,6 +70,8 @@ public enum PolicyVerdict: Equatable, Sendable {
     case allowDirect
     /// Require explicit user confirmation with the given reason.
     case requireConfirmation(reason: String)
+    /// Ask once before the request's first typing or clicking; one yes covers the rest of that request.
+    case requirePlanApproval(reason: String)
     /// Hard-block execution (e.g., password field or forbidden URL scheme).
     case block(reason: String)
 }
@@ -229,13 +231,16 @@ public enum ExecutionPolicy {
         switch (tier, mode) {
         case (.tier0ReadOnly, _):
             return .allowDirect
+        case (.tier1SafeDirect, .confirmMultiStep) where tool == .injectText,
+             (.tier2StatefulUI, .confirmMultiStep) where tool != .uiScroll && tool != .uiMoveMouse:
+            return .requirePlanApproval(reason: "Let me type and click for this request?")
         case (.tier1SafeDirect, .direct), (.tier1SafeDirect, .confirmMultiStep):
             return .allowDirect
         case (.tier1SafeDirect, .strict):
             return .requireConfirmation(reason: "Allow Pip to run \(tool.rawValue)?")
-        case (.tier2StatefulUI, .direct):
+        case (.tier2StatefulUI, .direct), (.tier2StatefulUI, .confirmMultiStep):
             return .allowDirect
-        case (.tier2StatefulUI, .confirmMultiStep), (.tier2StatefulUI, .strict):
+        case (.tier2StatefulUI, .strict):
             let desc = call.stringArg("target") ?? tool.rawValue
             return .requireConfirmation(reason: "Allow UI action: \(ControlText.clip(desc, limit: 60))?")
         case (.tier3HardGated, _):

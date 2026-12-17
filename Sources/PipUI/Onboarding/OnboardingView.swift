@@ -165,7 +165,7 @@ public struct OnboardingView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button(vm.step == .apiKey && !vm.hasStoredKey ? "Skip (Offline Mode)" : "Continue") {
+                    Button(vm.step == .apiKey && !vm.hasStoredKey ? "Skip for now" : "Continue") {
                         if let next = OnboardingStep(rawValue: vm.step.rawValue + 1) { vm.step = next }
                     }
                     .buttonStyle(.borderedProminent)

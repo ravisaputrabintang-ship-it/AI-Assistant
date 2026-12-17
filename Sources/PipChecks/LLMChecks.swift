@@ -1,112 +1,15 @@
 import Foundation
-import os
 import PipCore
 import PipEngine
 
-/// Stands in for HTTP endpoints inside URLSession, so clients are tested deterministically without any network.
-final class StubURLProtocol: URLProtocol, @unchecked Sendable {
-    enum Behavior: Sendable {
-        case chunks([String], status: Int = 200, thenError: URLError.Code? = nil)
-        case fail(URLError.Code)
-    }
-
-    private struct State: Sendable {
-        var behavior: Behavior = .chunks([])
-        var requestCount = 0
-    }
-    private static let state = OSAllocatedUnfairLock(initialState: State())
-
-    static var behavior: Behavior {
-        get { state.withLock { $0.behavior } }
-        set { state.withLock { $0.behavior = newValue } }
-    }
-    static var requestCount: Int {
-        get { state.withLock { $0.requestCount } }
-        set { state.withLock { $0.requestCount = newValue } }
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
-
-    override func startLoading() {
-        let currentBehavior = Self.state.withLock { s -> Behavior in
-            s.requestCount += 1
-            return s.behavior
-        }
-        switch currentBehavior {
-        case .fail(let code):
-            client?.urlProtocol(self, didFailWithError: URLError(code))
-        case .chunks(let chunks, let status, let thenError):
-            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Type": "application/x-ndjson"])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            for c in chunks { client?.urlProtocol(self, didLoad: Data(c.utf8)) }
-            if let thenError {
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
-                    self.client?.urlProtocol(self, didFailWithError: URLError(thenError))
-                }
-            } else {
-                client?.urlProtocolDidFinishLoading(self)
-            }
-        }
-    }
-
-    static func session() -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [StubURLProtocol.self]
-        return URLSession(configuration: config)
-    }
-}
-
-func blocking<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) throws -> T {
-    try runBlocking(body)
-}
-
 enum LLMChecks {
-    struct CollectResult: Sendable {
-        let text: String
-        let last: ChatChunk?
-        let error: (any Error)?
-    }
-
-    static func collect(_ client: OllamaClient) throws -> CollectResult {
-        let request = ChatRequest(model: "m", messages: [ChatMessage(role: "user", content: "hi")])
-        return try blocking {
-            var text = ""
-            var last: ChatChunk?
-            do {
-                for try await chunk in client.chat(request) {
-                    text += chunk.message?.content ?? ""
-                    last = chunk
-                }
-                return CollectResult(text: text, last: last, error: nil)
-            } catch {
-                return CollectResult(text: text, last: last, error: error)
-            }
-        }
-    }
-
     static func run() {
         Harness.run("ScreenRouter") {
-            expectEqual(ScreenRouter.parse("yes"), true, "routeParse yes")
-            expectEqual(ScreenRouter.parse(" Yes."), true, "routeParse Yes.")
-            expectEqual(ScreenRouter.parse("NO"), false, "routeParse NO")
-            expectEqual(ScreenRouter.parse("No, it doesn't."), false, "routeParse No, ...")
-            expectEqual(ScreenRouter.parse("maybe"), nil, "routeParse unclear")
-            expectEqual(ScreenRouter.parse(""), nil, "routeParse empty")
-
             expect(ScreenRouter.obviouslyAboutScreen("What is on my screen right now?"), "routeKeyword en")
             expect(ScreenRouter.obviouslyAboutScreen("Apa yang ada di layar saya?"), "routeKeyword id")
             expect(ScreenRouter.obviouslyAboutScreen("今、私の画面には何が表示されていますか?"), "routeKeyword ja")
             expect(!ScreenRouter.obviouslyAboutScreen("1 tambah 1 berapa?"), "routeKeyword none")
             expect(!ScreenRouter.obviouslyAboutScreen("Explain how screenplays are written"), "routeKeyword wholeWord")
-
-            let m = ScreenRouter.messages(question: "Apa ibu kota Jepang?")
-            expectEqual(m.first?.role, "system", "routeMessages system first")
-            expectEqual(m.last?.role, "user", "routeMessages question last")
-            expect(m.last?.content.contains("\"Apa ibu kota Jepang?\"") == true, "routeMessages question quoted")
-            expect(m.allSatisfy { $0.images == nil }, "routeMessages noImage")
         }
 
         Harness.run("LocalOnly") {
@@ -131,16 +34,6 @@ enum LLMChecks {
             expect(NetworkPolicy.isAllowed(URL(string: "http://127.0.0.1:11434/api/chat")!, internetAllowed: false),
                    "policyLocalhostAlways")
             expect(!LocalOnly.isAllowed(g), "localOnlyStillBlocksGemini")
-        }
-
-        Harness.run("NDJSONLineBuffer") {
-            var b = NDJSONLineBuffer()
-            expectEqual(b.append(Data("{\"a\":1}\n{\"b\"".utf8)).count, 1, "ndjsonSplit first")
-            expectEqual(b.append(Data(":2}\n".utf8)).map { String(decoding: $0, as: UTF8.self) },
-                        ["{\"b\":2}"], "ndjsonSplit second")
-            var c = NDJSONLineBuffer()
-            _ = c.append(Data("{\"tail\":true}".utf8))
-            expectEqual(c.flush().map { String(decoding: $0, as: UTF8.self) }, "{\"tail\":true}", "ndjsonFlush")
         }
 
         Harness.run("PromptBuilder") {
@@ -210,49 +103,6 @@ enum LLMChecks {
             e.record(user: "hello", assistant: "hi", at: t0)
             e.clear()
             expect(e.messages(at: t0).isEmpty, "historyClear")
-        }
-
-        Harness.run("ChatRequest") {
-            let r = ChatRequest(model: "qwen3-vl:4b-instruct", messages: [ChatMessage(role: "user", content: "x")])
-            let json = String(decoding: try JSONEncoder().encode(r), as: UTF8.self)
-            expect(json.contains("\"keep_alive\":\"30m\""), "requestJSON keep_alive")
-            expect(json.contains("\"num_ctx\":8192"), "requestJSON num_ctx")
-            expect(json.contains("\"stream\":true"), "requestJSON stream")
-        }
-
-        Harness.run("OllamaClient") {
-            let client = OllamaClient(session: StubURLProtocol.session())
-
-            StubURLProtocol.behavior = .chunks([
-                "{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
-                "{\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
-                "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"eval_count\":2}\n",
-            ])
-            let ok = try collect(client)
-            expectEqual(ok.text, "Hello", "stubStream text")
-            expectEqual(ok.last?.eval_count, 2, "stubStream eval_count")
-            expect(ok.error == nil, "stubStream no error")
-
-            StubURLProtocol.behavior = .fail(.cannotConnectToHost)
-            expectEqual(try collect(client).error as? OllamaError, .notRunning, "stubNotRunning")
-
-            StubURLProtocol.behavior = .chunks(
-                ["{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n"],
-                thenError: .networkConnectionLost)
-            let dropped = try collect(client)
-            expectEqual(dropped.error as? OllamaError, .interrupted, "stubDropsMidStream")
-            expectEqual(dropped.text, "Hel", "stubDropsMidStream kept text")
-
-            StubURLProtocol.behavior = .chunks(["{\"error\":\"model 'm' not found\"}"], status: 404)
-            expectEqual(try collect(client).error as? OllamaError, .modelMissing("m"), "stubModelMissing")
-
-            StubURLProtocol.behavior = .chunks(["{\"error\":\"out of memory\",\"done\":true}\n"])
-            expectEqual(try collect(client).error as? OllamaError, .server("out of memory"), "stubServerError")
-
-            StubURLProtocol.requestCount = 0
-            let remote = OllamaClient(baseURL: URL(string: "https://example.com")!, session: StubURLProtocol.session())
-            expectEqual(try collect(remote).error as? OllamaError, .blockedHost("example.com"), "blockedHostThrows")
-            expectEqual(StubURLProtocol.requestCount, 0, "blockedHostSendsNothing")
         }
     }
 }

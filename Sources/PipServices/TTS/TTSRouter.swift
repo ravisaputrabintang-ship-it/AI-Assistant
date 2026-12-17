@@ -52,9 +52,19 @@ public final class GeminiNeuralTTSEngine: TTSEngine {
     private var prefetchTask: Task<Result<[Data], Error>, Never>?
     private var prefetchedItem: (sentence: String, languageCode: String)?
     private var startedSinceIdle = false
+    /// After a failure the neural voice is skipped until then (see `NeuralTTSPause`).
+    private var neuralPausedUntil = Date.distantPast
 
     public var onFirstAudio: (() -> Void)?
     public var onFinished: (() -> Void)?
+
+    private func activeClient() -> (any NeuralTTSStreamingClient)? {
+        Date() < neuralPausedUntil ? nil : clientProvider()
+    }
+
+    private func pauseNeural(after error: Error) {
+        neuralPausedUntil = Date().addingTimeInterval(NeuralTTSPause.seconds(for: error))
+    }
 
     public init(clientProvider: @escaping () -> (any NeuralTTSStreamingClient)?,
                 configProvider: @escaping () -> TTSConfig,
@@ -159,6 +169,7 @@ public final class GeminiNeuralTTSEngine: TTSEngine {
                         self.fallback.enqueue(item.sentence, languageCode: item.languageCode)
                     case .failure(let err):
                         if !(err is CancellationError) {
+                            self.pauseNeural(after: err)
                             PipLog.info("prefetched neural TTS fallback to system voice: \(err)")
                             self.fallback.enqueue(item.sentence, languageCode: item.languageCode)
                         }
@@ -180,7 +191,7 @@ public final class GeminiNeuralTTSEngine: TTSEngine {
     }
 
     private func maybeStartPrefetch(generation gen: UInt64) {
-        guard prefetchTask == nil, !queue.isEmpty, let client = clientProvider() else { return }
+        guard prefetchTask == nil, !queue.isEmpty, let client = activeClient() else { return }
         let next = queue.removeFirst()
         prefetchedItem = next
         let cfg = configProvider()
@@ -208,7 +219,7 @@ public final class GeminiNeuralTTSEngine: TTSEngine {
     }
 
     private func synthesizeDirect(_ sentence: String, languageCode: String, generation gen: UInt64) async {
-        guard let client = clientProvider() else {
+        guard let client = activeClient() else {
             fallback.enqueue(sentence, languageCode: languageCode)
             return
         }
@@ -220,16 +231,21 @@ public final class GeminiNeuralTTSEngine: TTSEngine {
         )
         let textToSpeak = normalized.isEmpty ? sentence : normalized
         var receivedAny = false
+        var bytes = 0
         do {
             for try await pcm in client.streamNeuralTTS(text: textToSpeak, voice: cfg.voiceName, style: cfg.effectiveGeminiStyle, ttsModel: PipSettings.defaultGeminiTTSModel) {
                 guard !Task.isCancelled, generation == gen else { return }
                 receivedAny = true
+                bytes += pcm.count
                 pcmPlayer.enqueuePCM24kMonoL16(pcm, generation: gen)
             }
+            PipLog.info("neural TTS audio bytes=\(bytes)")
+            if bytes == 0, generation == gen { fallback.enqueue(sentence, languageCode: languageCode) }
         } catch is CancellationError {
             return
         } catch {
             if !receivedAny, generation == gen {
+                pauseNeural(after: error)
                 PipLog.info("neural TTS fallback to system voice: \(error)")
                 fallback.enqueue(sentence, languageCode: languageCode)
             }

@@ -17,20 +17,6 @@ public enum HotkeyChoice: String, CaseIterable, Sendable {
     }
 }
 
-public enum BrainMode: String, CaseIterable, Sendable {
-    case auto        // Gemini online when available, Ollama local fallback
-    case onlineOnly  // Gemini only
-    case localOnly   // Ollama local only (never touches network)
-
-    public var displayName: String {
-        switch self {
-        case .auto: "Auto (Online + Local Fallback)"
-        case .onlineOnly: "Online Only (Gemini)"
-        case .localOnly: "Offline Local Only (Ollama)"
-        }
-    }
-}
-
 public enum TTSProviderChoice: String, CaseIterable, Sendable {
     case auto          // Gemini Neural TTS when online, System/Local fallback offline
     case geminiNeural  // Gemini 3.8 Flash-Lite Neural TTS
@@ -50,7 +36,7 @@ public enum TTSProviderChoice: String, CaseIterable, Sendable {
 public enum ExecutionSafetyMode: String, CaseIterable, Sendable {
     /// Tier 0 & Tier 1 & Tier 2 run directly with Esc kill-switch; Tier 3 always hard-gated.
     case direct
-    /// Tier 0 & Tier 1 run directly; Tier 2 multi-step automation asks upfront; Tier 3 hard-gated.
+    /// Default. Asks once per request before typing or clicking; Tier 3 hard-gated.
     case confirmMultiStep
     /// Ask before any screen mutation.
     case strict
@@ -58,7 +44,7 @@ public enum ExecutionSafetyMode: String, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .direct: "Direct (Execute Immediately, Gate Sensitive Only)"
-        case .confirmMultiStep: "Balanced (Direct Simple Actions, Confirm Multi-Step)"
+        case .confirmMultiStep: "Balanced (Ask Once Before Typing or Clicking)"
         case .strict: "Strict (Confirm Before Any Screen Action)"
         }
     }
@@ -116,14 +102,12 @@ public final class PipSettings: @unchecked Sendable {
 
     private enum Key {
         static let debugMode = "debugMode"
-        static let model = "model"
         static let preferredLanguages = "preferredLanguages"
         static let hotkey = "hotkey"
         static let customHotkeyKeyCode = "customHotkeyKeyCode"
         static let customHotkeyModifiers = "customHotkeyModifiers"
         static let allowInternet = "allowInternet"
         static let geminiModel = "geminiModel"
-        static let brainMode = "brainMode"
         static let wakeWordEnabled = "wakeWordEnabled"
         static let wakeWordPhrases = "wakeWordPhrases"
         static let wakeWordSensitivity = "wakeWordSensitivity"
@@ -158,9 +142,10 @@ public final class PipSettings: @unchecked Sendable {
         static let companionPort = "companionPort"
     }
 
-    public static let defaultModel = "qwen3-vl:2b-instruct"
     public static let defaultLanguages = ["en", "id", "ja"]
     public static let defaultGeminiModel = "gemini-3.5-flash-lite"
+    /// Used when the main model's free quota runs out.
+    public static let backupGeminiModel = "gemini-4-hydrogen"
     public static let defaultGeminiTTSModel = "gemini-3.8-flash-lite-tts"
     public static let defaultWakePhrases = ["pip", "hello pip"]
     public static let defaultGeminiVoice = "Kore"
@@ -190,12 +175,6 @@ public final class PipSettings: @unchecked Sendable {
         set { defaults.set(newValue, forKey: Key.debugMode) }
     }
 
-    /// The Ollama model tag.
-    public var model: String {
-        get { defaults.string(forKey: Key.model) ?? Self.defaultModel }
-        set { defaults.set(newValue, forKey: Key.model) }
-    }
-
     /// Whisper language codes the user speaks, used to settle close language guesses.
     public var preferredLanguages: [String] {
         get { defaults.stringArray(forKey: Key.preferredLanguages) ?? Self.defaultLanguages }
@@ -223,15 +202,25 @@ public final class PipSettings: @unchecked Sendable {
         set { defaults.set(newValue, forKey: Key.allowInternet) }
     }
 
+    /// Forgets the settings of the retired offline model (its name and the routing mode). Safe to repeat.
+    public func removeRetiredLocalModelKeys() {
+        defaults.removeObject(forKey: "model")
+        defaults.removeObject(forKey: "brainMode")
+    }
+
+    /// Moves a saved Hydrogen choice to the faster Flash-Lite default, once (the user chose Flash-Lite as
+    /// main on 2026-12-17: first word 0.6 to 1.4 s against 2.2 to 4.2 s). Choosing Hydrogen again is respected.
+    public func migrateGeminiModelToFlashLite() {
+        let done = "geminiFlashLiteMigrated"
+        guard !defaults.bool(forKey: done) else { return }
+        defaults.set(true, forKey: done)
+        if geminiModel == Self.backupGeminiModel { geminiModel = Self.defaultGeminiModel }
+    }
+
     /// The Gemini model id.
     public var geminiModel: String {
         get { defaults.string(forKey: Key.geminiModel) ?? Self.defaultGeminiModel }
         set { defaults.set(newValue, forKey: Key.geminiModel) }
-    }
-
-    public var brainMode: BrainMode {
-        get { defaults.string(forKey: Key.brainMode).flatMap(BrainMode.init(rawValue:)) ?? .auto }
-        set { defaults.set(newValue.rawValue, forKey: Key.brainMode) }
     }
 
     public var wakeWordEnabled: Bool {
@@ -333,8 +322,17 @@ public final class PipSettings: @unchecked Sendable {
     }
 
     public var executionMode: ExecutionSafetyMode {
-        get { defaults.string(forKey: Key.executionMode).flatMap(ExecutionSafetyMode.init(rawValue:)) ?? .direct }
+        get { defaults.string(forKey: Key.executionMode).flatMap(ExecutionSafetyMode.init(rawValue:)) ?? .confirmMultiStep }
         set { defaults.set(newValue.rawValue, forKey: Key.executionMode) }
+    }
+
+    /// "Direct" used to be the default and was saved without anyone choosing it. Replace it once;
+    /// picking it again in the Control Center afterwards is respected.
+    public func migrateExecutionModeToAsk() {
+        let done = "executionModeAskMigrated"
+        guard !defaults.bool(forKey: done) else { return }
+        defaults.set(true, forKey: done)
+        if executionMode == .direct { executionMode = .confirmMultiStep }
     }
 
     public var weatherEnabled: Bool {
@@ -457,7 +455,7 @@ public final class PipSettings: @unchecked Sendable {
 
     /// Capabilities currently permitted by user preferences when Allow Internet is ON.
     public var enabledNetworkCapabilities: Set<NetworkCapability> {
-        guard allowInternet, brainMode != .localOnly else { return [] }
+        guard allowInternet else { return [] }
         var caps: Set<NetworkCapability> = [.gemini]
         if weatherEnabled { caps.insert(.weather) }
         if ipGeolocationFallback { caps.insert(.ipGeolocation) }

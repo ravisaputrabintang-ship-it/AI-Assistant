@@ -13,6 +13,32 @@ enum ControlCenterAndSettingsChecks {
         runOpenSettingsVoiceRoutingChecks()
         runThemesAndLoginItemChecks()
         runRestartPersistenceChecks()
+        runTypedTextSavedChecks()
+    }
+
+    /// A typed value must be kept even when the user never presses Return.
+    private static func runTypedTextSavedChecks() {
+        Harness.run("SettingsTypedTextSavedWithoutReturn") {
+            let suite = "pip.control.center.text.\(UUID().uuidString)"
+            let (city, saves) = try runMainActorBlocking { () async -> (String, Int) in
+                let defaults = UserDefaults(suiteName: suite)!
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let settings = PipSettings(defaults: defaults)
+                let vm = ControlCenterViewModel(settings: settings, keyStore: GeminiKeyStore(service: "pip.test.noop.\(suite)"))
+                var saves = 0
+                vm.onSettingsChanged = { saves += 1 }
+                vm.commitPendingText()
+                vm.manualLocationCity = "Ban"
+                vm.commitTextSoon()
+                vm.manualLocationCity = "Bandung"
+                vm.commitTextSoon()
+                vm.commitPendingText()
+                vm.commitPendingText()
+                return (settings.manualLocationCity, saves)
+            }
+            expectEqual(city, "Bandung", "typedValueSaved")
+            expectEqual(saves, 1, "savedOnce")
+        }
     }
 
     private static func runOpenSettingsVoiceRoutingChecks() {

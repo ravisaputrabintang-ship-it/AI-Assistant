@@ -7,6 +7,8 @@ public enum WakePhraseMatcher {
     /// Phonetic variants Whisper commonly produces for short "Pip" utterances across EN/ID/JA accents.
     private static let pipAliases: Set<String> = ["pip", "peep", "pib", "bip", "pipi", "ピップ"]
     private static let greetings: Set<String> = ["hello", "hey", "hi", "halo", "ok", "okay", "yo"]
+    /// Accepted only after a greeting: Whisper hears "Hello Pip" as "Hello beep", but a bare "beep" is not a wake.
+    private static let pipAliasesAfterGreeting: Set<String> = pipAliases.union(["beep"])
 
     public struct MatchResult: Equatable, Sendable {
         public var matchedPhrase: String
@@ -42,13 +44,13 @@ public enum WakePhraseMatcher {
             }
         }
 
-        // 2. Fuzzy phonetic match for "hello/hey pip" or standalone "pip" at utterance start
-        let first = normalizedTokens[0].word
-        if normalizedTokens.count >= 2, greetings.contains(first), pipAliases.contains(normalizedTokens[1].word) {
-            let endIdx = normalizedTokens[1].range.upperBound
-            return MatchResult(matchedPhrase: "hello pip", trailingCommand: cleanTrailing(String(trimmed[endIdx...])))
+        // 2. "hello/hey pip" anywhere in the window (people often say something first), or a bare "pip" at the start
+        for (greeting, name) in zip(normalizedTokens, normalizedTokens.dropFirst())
+        where greetings.contains(greeting.word) && pipAliasesAfterGreeting.contains(name.word) {
+            let rest = cleanTrailing(String(trimmed[name.range.upperBound...]))
+            return MatchResult(matchedPhrase: "hello pip", trailingCommand: rest)
         }
-        if pipAliases.contains(first) {
+        if pipAliases.contains(normalizedTokens[0].word) {
             let endIdx = normalizedTokens[0].range.upperBound
             return MatchResult(matchedPhrase: "pip", trailingCommand: cleanTrailing(String(trimmed[endIdx...])))
         }
@@ -99,6 +101,7 @@ public struct WhisperWakeWordScorer: WakeWordScorer {
 
     public func detectWake(in samples: [Float], phrases: [String], sensitivity: Double) async -> WakePhraseMatcher.MatchResult? {
         guard let text = await engine.transcribeWakeWindowAsync(samples, phrases: phrases), !text.isEmpty else { return nil }
+        PipLog.debug("wake heard: \(text.prefix(60))")
         return WakePhraseMatcher.match(text, phrases: phrases)
     }
 }
@@ -108,7 +111,8 @@ public enum WakeWordEvent: Sendable {
     /// Wake phrase heard; user may continue speaking (or already spoke a command in the same breath).
     case triggered(phrase: String)
     /// Complete hands-free utterance captured (from wake trigger through VAD trailing silence endpointing).
-    case commandCaptured(clip: AudioClip, preParsedCommand: String?)
+    /// The whole clip is transcribed again: the short wake window's text is too rough to act on.
+    case commandCaptured(clip: AudioClip)
     /// Trigger timed out with no follow-up speech.
     case timedOut
     /// Two-stage audio ducking transition while Pip is speaking (`0.20` ducked -> `1.0` restored).
@@ -120,16 +124,21 @@ public enum WakeWordEvent: Sendable {
 /// Continuous hands-free audio monitor consuming 80 ms frames from `SPSCRingBuffer`:
 /// - Uses `VADFrameScoring` (`SileroVAD`) + `AdaptiveNoiseFloor` + 160 ms onset confirmation to stay <2% CPU while idle
 /// - Keeps a 500 ms `AudioPreRollBuffer` so command onset is never clipped
-/// - Runs early-checkpoint wake scoring (~0.75 s) with a second full-breath check (1.35 s) for low latency
+/// - Scores the wake window early (~0.75 s), at 1.4 s, at a pause and at 2.2 s, sliding on while speech continues
 /// - Enforces two-stage audio ducking, live TTS output RMS comparison, and a 350 ms post-TTS echo tail guard
 /// - Endpoints commands automatically after 700 ms of post-speech silence with hard memory bounds
 public actor WakeWordDetector {
     public static let frameSize = 1280                // 80 ms @ 16 kHz
     public static let frameMs = 80
+    /// Frames quieter than this (RMS) skip the voice model. Measured room noise sits at 0.002-0.006.
+    public static let vadGateRMS: Float = 0.006
     public static let onsetConfirmFrames = 2          // 160 ms continuous speech before entering onset buffer
-    public static let earlyCheckSeconds = 0.75        // fast checkpoint for "Pip" / "Hello Pip"
-    public static let fullCheckSeconds = 1.35         // full checkpoint for "Hello Pip, what's the weather?"
-    public static let maxOnsetSamples = 24_000        // 1.5 s hard cap
+    public static let earlyCheckSeconds = 0.75        // fast checkpoint for a quick "Hello Pip"
+    public static let midCheckSeconds = 1.4
+    public static let fullCheckSeconds = 2.2          // a slow or hesitant "Hello ... Pip"
+    public static let pauseEndMs = 400                // a shorter gap is still inside the phrase
+    public static let overlapSamples = 16_000         // kept when speech runs on, so a phrase is not cut in half
+    public static let maxOnsetSamples = 35_200        // 2.2 s
     public static let maxCommandSeconds = 15.0        // 15 s hard cap
     public static let maxCommandSamples = Int(AudioClip.whisperSampleRate * maxCommandSeconds)
     public static let trailingSilenceMs = 700
@@ -137,8 +146,8 @@ public actor WakeWordDetector {
 
     private enum State {
         case idle
-        case onsetBuffering([Float], silentMs: Int, earlyChecked: Bool)
-        case recordingCommand([Float], heardSpeech: Bool, silentMs: Int, preParsed: String?)
+        case onsetBuffering([Float], silentMs: Int, checks: Int)
+        case recordingCommand([Float], heardSpeech: Bool, silentMs: Int)
     }
 
     private let ringBuffer: SPSCRingBuffer
@@ -154,6 +163,10 @@ public actor WakeWordDetector {
     private var ducking = AudioDuckingController()
     private var state: State = .idle
     private var consecutiveSpeechFrames = 0
+    /// Debug-mode heartbeat: the loudest mic level and voice score since the last report.
+    private var heardFrames = 0
+    private var peakRMS: Float = 0
+    private var peakProb: Float = 0
     private var ttsActive = false
     private var paused = false
     private var monitorTask: Task<Void, Never>?
@@ -253,10 +266,21 @@ public actor WakeWordDetector {
         let sensitivity = sensitivityProvider()
         let vadThreshold = Float(max(0.25, min(0.85, 1.0 - sensitivity * 0.6)))
         let speechProb: Float
-        if let vad {
+        if rms < Self.vadGateRMS {
+            // Quiet room: the voice model costs more CPU than the frame is worth, so it is not run.
+            speechProb = 0
+        } else if let vad {
             speechProb = vad.speechProbability(forFrame: frame)
         } else {
             speechProb = rms >= 0.015 ? 0.85 : 0.0
+        }
+
+        heardFrames += 1
+        peakRMS = max(peakRMS, rms)
+        peakProb = max(peakProb, speechProb)
+        if heardFrames >= 60 { // ~5 s
+            PipLog.debug("wake monitor peakRMS=\(peakRMS) peakVoice=\(peakProb) needs=\(vadThreshold) ttsActive=\(ttsActive)")
+            heardFrames = 0; peakRMS = 0; peakProb = 0
         }
 
         let decision = ducking.evaluate(
@@ -292,7 +316,7 @@ public actor WakeWordDetector {
             preRoll.append(frame)
             let seed = preRoll.snapshot()
             emit(.bargeInTriggered)
-            state = .recordingCommand(seed, heardSpeech: true, silentMs: 0, preParsed: nil)
+            state = .recordingCommand(seed, heardSpeech: true, silentMs: 0)
             return emitted
         case .allowNormal(let thresholdRMS):
             speechRMSFloor = thresholdRMS
@@ -308,57 +332,54 @@ public actor WakeWordDetector {
                 if consecutiveSpeechFrames >= Self.onsetConfirmFrames {
                     consecutiveSpeechFrames = 0
                     let seed = preRoll.snapshot()
-                    state = .onsetBuffering(seed, silentMs: 0, earlyChecked: false)
+                    state = .onsetBuffering(seed, silentMs: 0, checks: 0)
                 }
             } else {
                 consecutiveSpeechFrames = 0
             }
 
-        case .onsetBuffering(var buf, var silentMs, var earlyChecked):
+        case .onsetBuffering(var buf, var silentMs, var checks):
+            preRoll.append(frame) // keeps the pre-roll current for the window after this one
             let room = max(0, Self.maxOnsetSamples - buf.count)
             if room > 0 { buf.append(contentsOf: frame.prefix(room)) }
             silentMs = isSpeech ? 0 : (silentMs + Self.frameMs)
             let durationSec = Double(buf.count) / AudioClip.whisperSampleRate
 
-            let shouldEarlyCheck = !earlyChecked && (durationSec >= Self.earlyCheckSeconds || (durationSec >= 0.48 && silentMs >= 200))
-            let shouldFullCheck = durationSec >= Self.fullCheckSeconds || buf.count >= Self.maxOnsetSamples || (durationSec >= 0.55 && silentMs >= 240)
+            let paused = durationSec >= 0.55 && silentMs >= Self.pauseEndMs
+            let full = buf.count >= Self.maxOnsetSamples || durationSec >= Self.fullCheckSeconds
+            let early = checks == 0 && (durationSec >= Self.earlyCheckSeconds || (durationSec >= 0.48 && silentMs >= 200))
+            let mid = checks == 1 && durationSec >= Self.midCheckSeconds
 
-            if shouldEarlyCheck || shouldFullCheck {
-                let phrases = phrasesProvider()
-                let match = await scorer.detectWake(in: buf, phrases: phrases, sensitivity: sensitivity)
-                if let match {
-                    PipLog.info("wake word detected phrase=\"\(match.matchedPhrase)\" trailingChars=\(match.trailingCommand.count)")
-                    emit(.triggered(phrase: match.matchedPhrase))
-                    if !match.trailingCommand.isEmpty && silentMs >= 200 {
-                        state = .idle
-                        vad?.reset()
-                        emit(.commandCaptured(clip: AudioClip(samples: buf), preParsedCommand: match.trailingCommand))
-                    } else {
-                        let initialPreParsed = match.trailingCommand.isEmpty ? nil : match.trailingCommand
-                        state = .recordingCommand(buf, heardSpeech: !match.trailingCommand.isEmpty, silentMs: 0, preParsed: initialPreParsed)
-                    }
-                } else if shouldFullCheck {
-                    // Exhausted wake window without matching -> return to idle cleanly.
-                    state = .idle
-                    vad?.reset()
-                    preRoll.append(frame)
-                } else {
-                    // Early check missed (e.g. user still halfway through "Hello Pip...") -> allow one more check.
-                    earlyChecked = true
-                    state = .onsetBuffering(buf, silentMs: silentMs, earlyChecked: earlyChecked)
-                }
+            guard paused || full || early || mid else {
+                state = .onsetBuffering(buf, silentMs: silentMs, checks: checks)
+                break
+            }
+            checks += 1
+            let phrases = phrasesProvider()
+            PipLog.debug("wake window seconds=\(durationSec) rms=\(AudioMath.rms(buf[...]))")
+            if let match = await scorer.detectWake(in: buf, phrases: phrases, sensitivity: sensitivity) {
+                PipLog.info("wake word detected phrase=\"\(match.matchedPhrase)\" trailingChars=\(match.trailingCommand.count)")
+                emit(.triggered(phrase: match.matchedPhrase))
+                // A repeated wake phrase ("Hello beep. Hello beep.") is not a command.
+                let rest = match.trailingCommand
+                let spokeCommand = !rest.isEmpty && WakePhraseMatcher.match(rest, phrases: phrases) == nil
+                state = .recordingCommand(buf, heardSpeech: spokeCommand, silentMs: spokeCommand ? silentMs : 0)
+            } else if paused {
+                state = .idle
+                vad?.reset()
+            } else if full {
+                // Still talking: slide on, so a wake phrase across the boundary is heard whole next time.
+                state = .onsetBuffering(Array(buf.suffix(Self.overlapSamples)), silentMs: silentMs, checks: 1)
             } else {
-                state = .onsetBuffering(buf, silentMs: silentMs, earlyChecked: earlyChecked)
+                state = .onsetBuffering(buf, silentMs: silentMs, checks: checks)
             }
 
-        case .recordingCommand(var buf, var heardSpeech, var silentMs, var preParsed):
+        case .recordingCommand(var buf, var heardSpeech, var silentMs):
             let room = max(0, Self.maxCommandSamples - buf.count)
             if room > 0 { buf.append(contentsOf: frame.prefix(room)) }
             if isSpeech {
                 heardSpeech = true
                 silentMs = 0
-                // User kept speaking past the early-check window -> let full Whisper STT transcribe the full clip.
-                preParsed = nil
             } else {
                 silentMs += Self.frameMs
             }
@@ -366,13 +387,13 @@ public actor WakeWordDetector {
             if (heardSpeech && silentMs >= Self.trailingSilenceMs) || durationSec >= Self.maxCommandSeconds || buf.count >= Self.maxCommandSamples {
                 state = .idle
                 vad?.reset()
-                emit(.commandCaptured(clip: AudioClip(samples: buf), preParsedCommand: preParsed))
+                emit(.commandCaptured(clip: AudioClip(samples: buf)))
             } else if !heardSpeech && silentMs >= Self.noCommandTimeoutMs {
                 state = .idle
                 vad?.reset()
                 emit(.timedOut)
             } else {
-                state = .recordingCommand(buf, heardSpeech: heardSpeech, silentMs: silentMs, preParsed: preParsed)
+                state = .recordingCommand(buf, heardSpeech: heardSpeech, silentMs: silentMs)
             }
         }
         return emitted

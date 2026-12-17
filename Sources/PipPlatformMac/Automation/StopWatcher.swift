@@ -13,6 +13,7 @@ public final class StopWatcher {
     private let esc = EscHotkey(signature: 0x5049_5345, id: 2, logName: "stop watcher")
     private var onStop: ((String) -> Void)?
     private var armed = false
+    public var isArmed: Bool { armed }
     private var fired = false
 
     public init() {}

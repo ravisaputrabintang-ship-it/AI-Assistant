@@ -1,18 +1,19 @@
-// pipctl: headless CLI for PipEngine (STT, LLM, routing, voices, TTS, weather, location, UI inspection).
+// pipctl: headless CLI for PipEngine (STT, routing, voices, TTS, weather, location, UI inspection).
 import Foundation
 import PipCore
 import PipEngine
+import PipServices
 
 func usage() -> Never {
     print("""
     usage:
       pipctl stt [--langs en,id,ja] <audio file>...   transcribe + detect language
-      pipctl ask [--model m] [--image file] [--lang Name] [--ctx N] [--prewarm] [--placement system|afterImage] "<question>"
-      pipctl route "<question>" ...                   does it need the screen? (yes/no)
+      pipctl route "<question>" ...                   could it be about the screen? (yes/no, by words)
       pipctl voices [--langs en,id,ja]                 chosen voice per language
       pipctl say --lang <code> [--stream] "<text>"     speak (--stream: 20 chars / 50 ms)
       pipctl weather [--online] [city]                 live Open-Meteo weather check
       pipctl stt-profile [--model PATH] [--audio-ctx N] [--runs N] <audio file>...
+      pipctl wake <audio file>...                      replay through the hands-free wake detector
     """)
     exit(64)
 }
@@ -102,63 +103,61 @@ func sttProfile(_ args: [String]) throws {
     }
 }
 
-func ask(_ args: [String]) async throws {
-    var model = PipSettings.defaultModel
-    var imagePath: String?
-    var prewarm = false
-    var placement = LanguagePlacement.system
-    var language = "English"
-    var numCtx = 8192
-    var question: [String] = []
-    var i = 0
-    while i < args.count {
-        switch args[i] {
-        case "--model" where i + 1 < args.count: model = args[i + 1]; i += 2
-        case "--image" where i + 1 < args.count: imagePath = args[i + 1]; i += 2
-        case "--lang" where i + 1 < args.count: language = args[i + 1]; i += 2
-        case "--placement" where i + 1 < args.count:
-            placement = args[i + 1] == "afterImage" ? .afterImage : .system; i += 2
-        case "--ctx" where i + 1 < args.count: numCtx = Int(args[i + 1]) ?? 8192; i += 2
-        case "--prewarm": prewarm = true; i += 1
-        default: question.append(args[i]); i += 1
-        }
+/// The real Whisper wake scorer, printing each window the detector asks about.
+struct LoggingWakeScorer: WakeWordScorer {
+    let engine: WhisperEngine
+    func detectWake(in samples: [Float], phrases: [String], sensitivity: Double) async -> WakePhraseMatcher.MatchResult? {
+        let text = await engine.transcribeWakeWindowAsync(samples, phrases: phrases) ?? "(nil)"
+        print("    detector window \(String(format: "%.2f", Double(samples.count) / AudioClip.whisperSampleRate))s: \"\(text.prefix(60))\"")
+        return WakePhraseMatcher.match(text, phrases: phrases)
     }
-    guard !question.isEmpty else { usage() }
-    let image = try imagePath.map { try Data(contentsOf: URL(fileURLWithPath: $0)).base64EncodedString() }
-    let client = OllamaClient()
-    guard await client.isRunning() else {
-        print(OllamaError.notRunning.userMessage)
-        exit(3)
-    }
+}
 
-    if prewarm {
-        var warm = PromptBuilder.messages(history: [], userText: "", languageName: language,
-                                          imageBase64: image, placement: placement)
-        warm[warm.count - 1].content = ""
-        let t = ContinuousClock.now
-        for try await _ in client.chat(ChatRequest(model: model, messages: warm, options: ChatOptions(num_predict: 1))) {}
-        print("prewarm: \(ms(ContinuousClock.now - t))ms")
-    }
-
-    let messages = PromptBuilder.messages(history: [], userText: question.joined(separator: " "),
-                                          languageName: language, imageBase64: image, placement: placement)
-    let start = ContinuousClock.now
-    var firstToken: Int?
-    var last: ChatChunk?
-    var options = ChatOptions()
-    options.num_ctx = numCtx
-    for try await chunk in client.chat(ChatRequest(model: model, messages: messages, options: options)) {
-        if let text = chunk.message?.content, !text.isEmpty {
-            if firstToken == nil { firstToken = ms(ContinuousClock.now - start) }
-            print(text, terminator: "")
-            fflush(stdout)
+/// Replays a clip through the hands-free detector exactly as the app feeds it (80 ms frames),
+/// printing what the voice detector and the wake transcription produced.
+func wake(_ files: [String]) async throws {
+    guard !files.isEmpty else { usage() }
+    WhisperEngine.silenceLogs()
+    let recognizer = try SpeechRecognizer()
+    let vad = SileroVAD()
+    print("vad loaded=\(vad != nil)")
+    for file in files {
+        let samples = try AudioFileIO.load(URL(fileURLWithPath: file)).samples
+            + [Float](repeating: 0, count: 16_000) // trailing silence so the detector can finish
+        let frames = stride(from: 0, to: samples.count, by: WakeWordDetector.frameSize).map {
+            Array(samples[$0..<min($0 + WakeWordDetector.frameSize, samples.count)])
         }
-        last = chunk
+        let probs = frames.map { vad?.speechProbability(forFrame: $0) ?? -1 }
+        vad?.reset()
+        let rms = frames.map { AudioMath.rms($0[...]) }
+        print("\((file as NSString).lastPathComponent): frames=\(frames.count) "
+              + "maxProb=\(String(format: "%.2f", probs.max() ?? 0)) framesOver0.55=\(probs.filter { $0 >= 0.55 }.count) "
+              + "maxRMS=\(String(format: "%.3f", rms.max() ?? 0))")
+        for seconds in [WakeWordDetector.earlyCheckSeconds, WakeWordDetector.fullCheckSeconds] {
+            let window = Array(samples.prefix(Int(seconds * AudioClip.whisperSampleRate)))
+            let a = ContinuousClock.now
+            let text = await recognizer.engine.transcribeWakeWindowAsync(window) ?? "(nil)"
+            print("  wake text of first \(seconds) s (\(ms(ContinuousClock.now - a))ms): \"\(text)\"")
+        }
+        let settings = PipSettings()
+        let detector = WakeWordDetector(
+            ringBuffer: SPSCRingBuffer(minimumCapacity: 1024), vad: vad,
+            scorer: LoggingWakeScorer(engine: recognizer.engine),
+            phrases: { settings.wakeWordPhrases }, sensitivity: { settings.wakeWordSensitivity },
+            bargeIn: { false })
+        var events: [String] = []
+        for (i, frame) in frames.enumerated() {
+            for e in await detector.processFrameForTesting(frame, nowMs: i * WakeWordDetector.frameMs) {
+                switch e {
+                case .triggered(let p): events.append("\(i * 80)ms triggered(\(p))")
+                case .commandCaptured(let c): events.append("\(i * 80)ms command \(String(format: "%.1f", c.duration))s")
+                case .timedOut: events.append("\(i * 80)ms timedOut")
+                default: break
+                }
+            }
+        }
+        print("  events: \(events.isEmpty ? "none" : events.joined(separator: ", "))")
     }
-    let nsToMs = { (v: Int64?) in v.map { "\($0 / 1_000_000)" } ?? "-" }
-    print("\n---\nfirst_token=\(firstToken.map(String.init) ?? "-")ms prompt_eval_count=\(last?.prompt_eval_count.map(String.init) ?? "-") "
-          + "prompt_eval=\(nsToMs(last?.prompt_eval_duration))ms load=\(nsToMs(last?.load_duration))ms "
-          + "eval_count=\(last?.eval_count.map(String.init) ?? "-") total=\(ms(ContinuousClock.now - start))ms")
 }
 
 func weather(_ args: [String]) async throws {
@@ -242,21 +241,16 @@ if command == "weather" {
     exit(0)
 }
 if command == "route" {
-    let client = OllamaClient()
-    guard await client.isRunning() else { print(OllamaError.notRunning.userMessage); exit(3) }
-    let model = PipSettings().model
     for q in args.dropFirst() {
-        let (yes, how, ms) = await ScreenRouterClient.needsScreen(client: client, model: model, question: q)
-        print("\(yes ? "yes" : "no ")  \(ms)ms  \(how)  \(q)")
+        let obvious = ScreenRouter.obviouslyAboutScreen(q)
+        let might = obvious || ScreenRouter.mightBeAboutScreen(q)
+        print("\(might ? "yes" : "no ")  \(obvious ? "screen-word" : (might ? "pointing-word" : "no-pointing-words"))  \(q)")
     }
     exit(0)
 }
-if command == "ask" {
+if command == "wake" {
     do {
-        try await ask(Array(args.dropFirst()))
-    } catch let e as OllamaError {
-        print(e.userMessage)
-        exit(e == .notRunning ? 3 : 1)
+        try await wake(Array(args.dropFirst()))
     } catch {
         FileHandle.standardError.write("pipctl: \(error)\n".data(using: .utf8)!)
         exit(1)
