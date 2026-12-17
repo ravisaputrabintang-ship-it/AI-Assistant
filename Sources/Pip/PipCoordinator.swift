@@ -726,8 +726,8 @@ final class PipCoordinator {
                                    shot: Screenshot?, envelope: ContextEnvelope,
                                    plan: TurnRoutingPlan, windowContext: ActiveWindowContext?,
                                    unclear: Bool, turnID id: UInt64, started: ContinuousClock.Instant) async {
-        var gemini = geminiClient()
-        var usingBackup = settings.geminiModel == PipSettings.backupGeminiModel || chooser.primaryQuotaActive(now: Date())
+        var activeModel = currentGeminiModel()
+        var gemini = geminiClient(model: activeModel)
         let baseMessages = PromptBuilder.messages(
             history: past, userText: t.text, languageName: language,
             imageBase64: shot?.base64, placement: .afterImage, unclear: unclear,
@@ -802,12 +802,16 @@ final class PipCoordinator {
                         break retryLoop
                     }
                     guard let failure = FallbackRule.failure(for: error) else { return }
-                    if failure == .quota, !usingBackup {
-                        PipLog.info("gemini quota used up; switching to \(PipSettings.backupGeminiModel)")
-                        usingBackup = true
-                        chooser.recordPrimaryQuota(at: Date())
-                        gemini = geminiClient(model: PipSettings.backupGeminiModel)
-                        continue retryLoop
+                    if failure == .quota {
+                        chooser.recordModelQuota(activeModel, at: Date())
+                        if let next = chooser.availableModel(selected: settings.geminiModel,
+                                                             fallbacks: PipSettings.geminiFallbackModels, now: Date()),
+                           next != activeModel {
+                            PipLog.info("gemini quota used up on \(activeModel); switching to \(next)")
+                            activeModel = next
+                            gemini = geminiClient(model: next)
+                            continue retryLoop
+                        }
                     }
                     switch FallbackRule.afterFailure(failure, attempt: attempt, stillOnline: chooseBrain() == .online) {
                     case .retry:
@@ -1113,10 +1117,16 @@ final class PipCoordinator {
         return chooseBrain() == .online ? "online (Gemini)" : "offline"
     }
 
+    /// The model to ask now: the chosen one, or the first fallback whose quota isn't used up.
+    private func currentGeminiModel() -> String {
+        chooser.availableModel(selected: settings.geminiModel, fallbacks: PipSettings.geminiFallbackModels, now: Date())
+            ?? settings.geminiModel
+    }
+
     private func geminiClient(model: String? = nil) -> GeminiClient {
         let ks = self.keyStore
         let s = self.settings
-        let chosen = model ?? (chooser.primaryQuotaActive(now: Date()) ? PipSettings.backupGeminiModel : s.geminiModel)
+        let chosen = model ?? currentGeminiModel()
         return GeminiClient(model: chosen, key: { ks.load() },
                             internetAllowed: { s.allowInternet },
                             session: geminiSession, usageSink: UsageStore.shared)

@@ -48,3 +48,7 @@ Two gaps: (1) the barge-in level check compared the microphone with the *neural*
 ## 2026-12-17 — Model list and Gemini usage in settings
 - Intelligence & Tools: a Model picker (Flash-Lite, Hydrogen, plus a custom id) and a "Gemini Usage" panel: requests, tokens and free-limit hits per model, for today and the last 30 days. The counts are Pip's own (from each reply's `usageMetadata`), stored as numbers only in UserDefaults. Google does not report remaining quota or credit to apps, so the panel says cost is $0.00 (free tier only) and points to aistudio.google.com/usage. Checks: `GeminiUsageCounts`.
 - Not verified: the panel was not looked at on screen, and no live Gemini request was counted (quota was used up that day).
+
+## 2026-12-17 — Gemini model fallback chain
+- When a model's free quota is used up, Pip now tries the next model in `PipSettings.geminiFallbackModels` (`gemini-4-hydrogen`, then `gemini-3-flash-preview`), remembering each exhausted model for 15 min (`BrainChooser.recordModelQuota`, `ModelChain`). Each model has its own daily quota. Checks: `QuotaAwareChoices`.
+- Not verified: whether `gemini-3-flash-preview` has free-tier access on this key (Google's docs don't list free limits per text model; the AI Studio rate-limit page does), and nothing was tried live (quota was used up).
