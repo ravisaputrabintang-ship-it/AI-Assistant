@@ -1119,7 +1119,7 @@ final class PipCoordinator {
         let chosen = model ?? (chooser.primaryQuotaActive(now: Date()) ? PipSettings.backupGeminiModel : s.geminiModel)
         return GeminiClient(model: chosen, key: { ks.load() },
                             internetAllowed: { s.allowInternet },
-                            session: geminiSession)
+                            session: geminiSession, usageSink: UsageStore.shared)
     }
 
     private func interruptTurn() {

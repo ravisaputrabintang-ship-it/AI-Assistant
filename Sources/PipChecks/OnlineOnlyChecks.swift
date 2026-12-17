@@ -103,6 +103,36 @@ enum OnlineOnlyChecks {
             expectEqual(NeuralTTSPause.seconds(for: URLError(.timedOut)), NeuralTTSPause.other, "voicePausesShortOtherwise")
         }
 
+        Harness.run("GeminiUsageCounts") {
+            let sse = #"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"thoughtsTokenCount":10,"totalTokenCount":160}}"#
+            expectEqual(GeminiProtocol.usage(fromEvent: Data(sse.utf8)), GeminiUsage(promptTokens: 120, outputTokens: 40), "usageParsed")
+            expectEqual(GeminiProtocol.usage(fromEvent: Data(#"{"candidates":[]}"#.utf8)), nil, "usageAbsent")
+
+            var l = UsageLedger()
+            l.record(model: "a", usage: GeminiUsage(promptTokens: 1000, outputTokens: 500), day: "2026-12-17")
+            l.record(model: "a", usage: nil, day: "2026-12-17")
+            l.record(model: "b", usage: GeminiUsage(promptTokens: 10, outputTokens: 5), day: "2026-12-17")
+            l.recordQuotaHit(model: "a", day: "2026-12-17")
+            l.record(model: "a", usage: GeminiUsage(promptTokens: 200, outputTokens: 0), day: "2026-12-16")
+            let today = l.rows(day: "2026-12-17")
+            expectEqual(today.map(\.model), ["a", "b"], "busiestFirst")
+            expectEqual(today[0].entry.requests, 2, "countsRequests")
+            expectEqual(today[0].entry.tokens, 1500, "countsTokens")
+            expectEqual(today[0].text, "2 requests · 1.5K tokens · free limit hit 1×", "rowText")
+            expectEqual(l.rows(day: "2026-12-16").first?.entry.tokens, 200, "otherDaySeparate")
+            expectEqual(l.rowsAllKept().first { $0.model == "a" }?.entry.requests, 3, "allKeptSums")
+            expectEqual(UsageRow(model: "c", entry: UsageLedger.Entry(requests: 1)).text, "1 request · 0 tokens", "singularRequest")
+
+            var old = UsageLedger()
+            for d in 1...40 { old.record(model: "a", usage: nil, day: String(format: "2026-11-%02d", d)) }
+            expectEqual(old.days.count, UsageLedger.keepDays, "keepsThirtyDays")
+            let decoded = try! JSONDecoder().decode(UsageLedger.self, from: try! JSONEncoder().encode(l))
+            expectEqual(decoded, l, "ledgerSurvivesSaving")
+
+            let ids = PipSettings.geminiModelChoices.map(\.id)
+            expect(ids.contains(PipSettings.defaultGeminiModel) && ids.contains(PipSettings.backupGeminiModel), "modelListHasMainAndBackup")
+        }
+
         Harness.run("RetiredLocalModelSettings") {
             let suite = "pip.checks.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!

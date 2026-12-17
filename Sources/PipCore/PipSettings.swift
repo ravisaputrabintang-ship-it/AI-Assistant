@@ -17,6 +17,12 @@ public enum HotkeyChoice: String, CaseIterable, Sendable {
     }
 }
 
+public struct GeminiModelChoice: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let note: String
+}
+
 public enum TTSProviderChoice: String, CaseIterable, Sendable {
     case auto          // Gemini Neural TTS when online, System/Local fallback offline
     case geminiNeural  // Gemini 3.8 Flash-Lite Neural TTS
@@ -142,6 +148,11 @@ public final class PipSettings: @unchecked Sendable {
         static let companionPort = "companionPort"
     }
 
+    /// Models offered in Control Center. Anything else can still be typed there.
+    public static let geminiModelChoices: [GeminiModelChoice] = [
+        GeminiModelChoice(id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", note: "Fastest · free tier"),
+        GeminiModelChoice(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", note: "Smarter, slower · free tier"),
+    ]
     public static let defaultLanguages = ["en", "id", "ja"]
     public static let defaultGeminiModel = "gemini-3.5-flash-lite"
     /// Used when the main model's free quota runs out.

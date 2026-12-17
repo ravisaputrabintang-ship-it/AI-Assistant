@@ -44,6 +44,9 @@ public final class ControlCenterViewModel: ObservableObject {
     @Published public var apiKeyInput: String = ""
     @Published public var hasStoredKey: Bool = false
     @Published public var apiKeyStatus: String = ""
+    @Published public var usageToday: [UsageRow] = []
+    @Published public var usageAll: [UsageRow] = []
+    private var liveTicks = 0
 
     // Mirrored persisted settings (triggering immediate SwiftUI updates + coordinator callbacks)
     @Published public var allowInternet: Bool
@@ -143,8 +146,18 @@ public final class ControlCenterViewModel: ObservableObject {
                 let level = self.levelProvider()
                 // Publishing redraws the whole window, so ignore changes too small to see.
                 if abs(level - self.micLevel) > 0.002 { self.micLevel = level }
+                self.liveTicks += 1
+                if self.liveTicks % 20 == 0 { self.refreshUsage() }
             }
         }
+    }
+
+    public func refreshUsage() {
+        let ledger = UsageStore.shared.snapshot()
+        let today = ledger.rows(day: UsageLedger.dayKey(Date()))
+        let all = ledger.rowsAllKept()
+        if today != usageToday { usageToday = today }
+        if all != usageAll { usageAll = all }
     }
 
     public func stopLiveRefresh() {
@@ -156,6 +169,7 @@ public final class ControlCenterViewModel: ObservableObject {
         permissions = Permissions.snapshot()
         inputDevices = AudioInputDevice.availableDevices()
         hasStoredKey = keyStore.hasKey
+        refreshUsage()
         recentLogs = PipLog.recentLines()
         // Sync settings that may have been changed from Menu Bar or Onboarding Wizard
         if wakeWordEnabled != settings.wakeWordEnabled { wakeWordEnabled = settings.wakeWordEnabled }

@@ -44,3 +44,7 @@ Two gaps: (1) the barge-in level check compared the microphone with the *neural*
 ## 2026-12-17 — Quota-aware model choice, Flash-Lite main
 - The user chose `gemini-3.5-flash-lite` as the main model (first word 0.6 to 1.4 s against Hydrogen's 2.2 to 4.2 s); `gemini-4-hydrogen` is now the quota backup. A saved Hydrogen choice moves to Flash-Lite once at launch (`migrateGeminiModelToFlashLite`).
 - When the main model hits quota, Pip uses the backup for 15 min instead of asking the main one first. The neural voice is skipped for 10 min after a quota error (1 min otherwise). The 15-minute pause now says "free limit is used up" or "key not accepted" instead of the generic message. Checks: `QuotaAwareChoices`. Not measured live: Gemini quota was used up that day.
+
+## 2026-12-17 — Model list and Gemini usage in settings
+- Intelligence & Tools: a Model picker (Flash-Lite, Hydrogen, plus a custom id) and a "Gemini Usage" panel: requests, tokens and free-limit hits per model, for today and the last 30 days. The counts are Pip's own (from each reply's `usageMetadata`), stored as numbers only in UserDefaults. Google does not report remaining quota or credit to apps, so the panel says cost is $0.00 (free tier only) and points to aistudio.google.com/usage. Checks: `GeminiUsageCounts`.
+- Not verified: the panel was not looked at on screen, and no live Gemini request was counted (quota was used up that day).

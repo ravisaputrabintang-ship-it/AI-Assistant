@@ -375,6 +375,23 @@ public struct ControlCenterView: View {
         }
     }
 
+    private func usageBlock(title: String, rows: [UsageRow]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.subheadline.bold())
+            if rows.isEmpty {
+                Text("No Gemini requests yet.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(rows) { row in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(row.model).font(.caption.monospaced())
+                        Spacer()
+                        Text(row.text).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: 4. Intelligence & Tools
 
     private var intelligencePane: some View {
@@ -386,8 +403,18 @@ public struct ControlCenterView: View {
                     Toggle("Allow Internet (Gemini, Live Weather, Search Grounding)", isOn: $vm.allowInternet)
                         .onChange(of: vm.allowInternet) { _, _ in vm.persistAndNotify() }
 
+                    Picker("Model", selection: $vm.geminiModel) {
+                        ForEach(PipSettings.geminiModelChoices) { m in
+                            Text("\(m.name) — \(m.note)").tag(m.id)
+                        }
+                        if !PipSettings.geminiModelChoices.contains(where: { $0.id == vm.geminiModel }) {
+                            Text("Custom: \(vm.geminiModel)").tag(vm.geminiModel)
+                        }
+                    }
+                    .onChange(of: vm.geminiModel) { _, _ in vm.persistAndNotify() }
+
                     HStack {
-                        Text("Gemini Model:")
+                        Text("Custom model id:")
                         TextField(PipSettings.defaultGeminiModel, text: $vm.geminiModel)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { vm.persistAndNotify() }
@@ -409,6 +436,17 @@ public struct ControlCenterView: View {
                         Text(vm.apiKeyStatus).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .padding(8)
+            }
+
+            GroupBox("Gemini Usage (counted by Pip on this Mac)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    usageBlock(title: "Today", rows: vm.usageToday)
+                    usageBlock(title: "Last 30 days", rows: vm.usageAll)
+                    Text("Cost so far: $0.00. Pip only uses the free tier, so nothing is charged. Google does not tell apps how much free quota is left; the daily limit resets at midnight Pacific time. Check aistudio.google.com/usage for Google's own numbers.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
             }
 

@@ -9,11 +9,14 @@ public final class GeminiClient: NeuralTTSStreamingClient, @unchecked Sendable {
     private let key: @Sendable () -> String?
     private let internetAllowed: @Sendable () -> Bool
     private let session: URLSession
+    private let usageSink: (any GeminiUsageSink)?
 
     public init(model: String,
                 key: @escaping @Sendable () -> String?,
                 internetAllowed: @escaping @Sendable () -> Bool,
-                session: URLSession = .shared) {
+                session: URLSession = .shared,
+                usageSink: (any GeminiUsageSink)? = nil) {
+        self.usageSink = usageSink
         self.model = model
         self.key = key
         self.internetAllowed = internetAllowed
@@ -122,16 +125,21 @@ public final class GeminiClient: NeuralTTSStreamingClient, @unchecked Sendable {
                             errorBody.append(b)
                             if errorBody.count >= 65_536 { break }
                         }
-                        throw GeminiError.failure(.from(httpStatus: status,
-                                                        errorStatus: GeminiProtocol.errorStatus(fromBody: errorBody)))
+                        let failure = GeminiFailure.from(httpStatus: status,
+                                                         errorStatus: GeminiProtocol.errorStatus(fromBody: errorBody))
+                        if failure == .quota { usageSink?.quotaHit(model: model) }
+                        throw GeminiError.failure(failure)
                     }
 
                     var gotAny = false
+                    var lastUsage: GeminiUsage?
+                    defer { if gotAny { usageSink?.record(model: model, usage: lastUsage) } }
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data:") else { continue }
                         var payload = line.dropFirst(5)
                         if payload.first == " " { payload = payload.dropFirst() }
                         guard !payload.isEmpty else { continue }
+                        if let u = GeminiProtocol.usage(fromEvent: Data(payload.utf8)) { lastUsage = u }
                         let events = GeminiProtocol.events(fromEvent: Data(payload.utf8))
                         for ev in events {
                             gotAny = true
