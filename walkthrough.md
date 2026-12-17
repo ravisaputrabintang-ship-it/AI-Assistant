@@ -52,3 +52,6 @@ Two gaps: (1) the barge-in level check compared the microphone with the *neural*
 ## 2026-12-17 — Gemini model fallback chain
 - When a model's free quota is used up, Pip now tries the next model in `PipSettings.geminiFallbackModels` (`gemini-4-hydrogen`, then `gemini-3-flash-preview`), remembering each exhausted model for 15 min (`BrainChooser.recordModelQuota`, `ModelChain`). Each model has its own daily quota. Checks: `QuotaAwareChoices`.
 - Not verified: whether `gemini-3-flash-preview` has free-tier access on this key (Google's docs don't list free limits per text model; the AI Studio rate-limit page does), and nothing was tried live (quota was used up).
+
+## 2026-12-17 — Quota reset timer
+- The Gemini Usage panel shows "Free quota resets in Xh Ym (at HH:MM your time)", counting down to midnight Pacific time (`QuotaReset`, updated every 30 s). It is Google's published daily reset time, not a value Google reports per key. Checks: `QuotaResetTime`. Not verified: the panel was not looked at on screen.
