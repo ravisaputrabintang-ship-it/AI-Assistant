@@ -142,9 +142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.delegate = self
         statusItem.menu = menu
+        statusItem.isVisible = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            let w = self?.statusItem.button?.window
+            PipLog.info("menu bar icon onscreen=\(w?.isVisible ?? false) occluded=\(!(w?.occlusionState.contains(.visible) ?? false)) x=\(Int(w?.frame.origin.x ?? -1))")
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        PipLog.info("menu bar menu opened")
         syncMenuStates()
     }
 
