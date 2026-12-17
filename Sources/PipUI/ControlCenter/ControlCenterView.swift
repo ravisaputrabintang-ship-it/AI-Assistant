@@ -443,6 +443,14 @@ public struct ControlCenterView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     usageBlock(title: "Today", rows: vm.usageToday)
                     usageBlock(title: "Last 30 days", rows: vm.usageAll)
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        let reset = QuotaReset.next(after: context.date)
+                        HStack {
+                            Image(systemName: "timer")
+                            Text("Free quota resets in \(QuotaReset.remainingText(until: reset, now: context.date)) (at \(QuotaReset.clockText(reset, in: .current)) your time)")
+                                .font(.callout.bold())
+                        }
+                    }
                     Text("Cost so far: $0.00. Pip only uses the free tier, so nothing is charged. Google does not tell apps how much free quota is left; the daily limit resets at midnight Pacific time. Check aistudio.google.com/usage for Google's own numbers.")
                         .font(.caption).foregroundStyle(.secondary)
                 }

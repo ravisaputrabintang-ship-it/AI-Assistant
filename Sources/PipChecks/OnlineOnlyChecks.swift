@@ -143,6 +143,22 @@ enum OnlineOnlyChecks {
             expect(ids.contains(PipSettings.defaultGeminiModel) && ids.contains(PipSettings.backupGeminiModel), "modelListHasMainAndBackup")
         }
 
+        Harness.run("QuotaResetTime") {
+            var pt = Calendar(identifier: .gregorian)
+            pt.timeZone = QuotaReset.timeZone
+            let now = pt.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 9, minute: 30))!
+            let reset = QuotaReset.next(after: now)
+            expectEqual(pt.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 0, minute: 0)), reset, "resetsAtNextPacificMidnight")
+            expectEqual(QuotaReset.remainingText(until: reset, now: now), "14h 30m", "remainingHoursMinutes")
+            expectEqual(QuotaReset.remainingText(until: reset, now: reset.addingTimeInterval(-90)), "1m", "remainingMinutes")
+            expectEqual(QuotaReset.remainingText(until: reset, now: reset.addingTimeInterval(-20)), "under a minute", "remainingSeconds")
+            expectEqual(QuotaReset.remainingText(until: reset, now: reset.addingTimeInterval(5)), "under a minute", "afterResetNeverNegative")
+            let wib = TimeZone(secondsFromGMT: 7 * 3600)!
+            expectEqual(QuotaReset.clockText(reset, in: wib), "15:00", "resetClockInJakarta")
+            let justAfter = pt.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 0, minute: 0, second: 1))!
+            expectEqual(QuotaReset.next(after: justAfter), reset, "justAfterMidnightGivesNextDay")
+        }
+
         Harness.run("RetiredLocalModelSettings") {
             let suite = "pip.checks.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
